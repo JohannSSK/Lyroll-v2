@@ -242,6 +242,10 @@ bool lyric_view_build(const LyricBuffer *lb, const char *utf8,
     view->lines[i].start_byte = src->start_byte;
     view->lines[i].end_byte = src->end_byte;
   }
+  /* How many characters exist before the first visible line. The typing test
+   * needs it: when earlier lines scroll out of view, the cursor is still
+   * counted from the start of the whole text. */
+  view->first_char = all[first].start_char;
   view->line_count = shown;
   view->first_line = first;
   free(all);
@@ -295,3 +299,50 @@ LyricLineParts lyric_view_line_parts(const LyricView *view, LyricSpan line) {
   parts.has_highlight = true;
   return parts;
 }
+
+/* ---- caret geometry --------------------------------------------------- */
+
+/* Characters in a byte span of UTF-8. */
+static size_t span_chars(const char *text, size_t start_byte, size_t end_byte) {
+  size_t n = 0;
+  for (size_t b = start_byte; b < end_byte; b++) {
+    if (((unsigned char)text[b] & 0xC0) != 0x80) {
+      n++;
+    }
+  }
+  return n;
+}
+
+LyricCaretLine lyric_view_caret_line(const LyricView *view, size_t line_index,
+                                     size_t typed, const char *utf8) {
+  LyricCaretLine out = {0};
+  if (view == NULL || utf8 == NULL || line_index >= view->line_count) {
+    return out;
+  }
+  /* Characters before this line, counted from the first visible one. */
+  size_t chars_seen = view->first_char;
+  for (size_t i = 0; i < line_index; i++) {
+    const LyricSpan prev = view->lines[i];
+    const size_t chars = span_chars(utf8, prev.start_byte, prev.end_byte);
+    chars_seen += chars + (utf8[prev.end_byte] == '\n' ? 1 : 0);
+  }
+  const LyricSpan line = view->lines[line_index];
+  const size_t line_chars = span_chars(utf8, line.start_byte, line.end_byte);
+  const bool has_newline = utf8[line.end_byte] == '\n';
+
+  size_t typed_here = 0;
+  if (typed > chars_seen) {
+    typed_here = typed - chars_seen;
+    if (typed_here > line_chars) {
+      typed_here = line_chars;
+    }
+  }
+  out.typed_on_line = typed_here;
+  /* The caret is on this line while the cursor is inside its characters or at
+   * the very end of it (where the next key is the newline). */
+  out.on_this_line = typed >= chars_seen && typed <= chars_seen + line_chars;
+  out.ends_with_newline = has_newline;
+  return out;
+}
+
+

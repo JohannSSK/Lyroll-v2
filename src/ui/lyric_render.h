@@ -40,3 +40,4 @@ void lyric_render_set_granularity(LyricRender *render,
 /* The most recent layout, for tests and inspection. Returns the internal
  * view; do not free it. */
 const LyricView *lyric_render_view(const LyricRender *render);
+

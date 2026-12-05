@@ -43,6 +43,9 @@ typedef struct {
   bool complete;
   /* Future text is omitted from line parts in progressive view mode. */
   bool reveal_only;
+  /* Index of the first character of the first visible line within the whole
+   * text. Zero unless earlier lines have scrolled out of view. */
+  size_t first_char;
   /* Characters typed so far. For a CoRoll take the text is never a prefix, so
    * this is what the renderer uses to decide what to paint over the ghost
    * text. For normal mode it equals the revealed character count. */
@@ -93,3 +96,16 @@ size_t lyric_view_bytes_for_chars(const char *utf8, size_t n_chars);
 /* 0-based line number containing stored character `char_index`, or 0 when
  * the buffer is empty. Used to decide the scroll position. */
 size_t lyric_view_line_of_char(const LyricBuffer *lb, size_t char_index);
+
+/* Where the typing caret goes for character `typed` of a CoRoll take, given
+ * the visible lines. A line owns the '\n' that ends it, so once the Enter is
+ * typed the caret belongs to the start of the next line; forgetting that put
+ * the caret on the wrong line at every line break. */
+typedef struct {
+  bool on_this_line;      /* the caret belongs to this line */
+  size_t typed_on_line;   /* how many of its characters are typed */
+  bool ends_with_newline; /* the next character after this line is '\n' */
+} LyricCaretLine;
+
+LyricCaretLine lyric_view_caret_line(const LyricView *view, size_t line_index,
+                                     size_t typed, const char *utf8);
