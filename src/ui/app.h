@@ -5,9 +5,7 @@
 #include "ui/editor.h"
 
 /* The main window: song list on the left, editor on the right.
- *
- * Everything the user does while authoring happens here; the optional widget
- * (widget/) is display-only. See docs/decisions.md. */
+ * Everything the user does while authoring happens here. */
 
 typedef struct App App;
 
@@ -24,7 +22,7 @@ GtkWindow *app_window(App *app);
 /* Re-read the song list from the database. */
 void app_refresh_library(App *app);
 
-/* The editor pane. Exposed for tests and for the widget, which mirrors it. */
+/* The editor pane. Exposed for tests. */
 Editor *app_editor(App *app);
 
 /* Open one song in the editor and start showing its letters. */

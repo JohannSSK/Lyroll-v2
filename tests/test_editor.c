@@ -93,6 +93,31 @@ static void ensure_display(void) {
   }
 }
 
+/* Lyrics must still be capturable after a transport button takes focus. The
+ * editor owns a capture-phase key controller on its root, so descendant
+ * controls cannot intercept unmodified lyric characters first. */
+static bool editor_captures_keys_from_root(Editor *editor) {
+  GListModel *controllers =
+      gtk_widget_observe_controllers(editor_widget(editor));
+  bool found = false;
+  const guint count = g_list_model_get_n_items(controllers);
+  for (guint i = 0; i < count; i++) {
+    GtkEventController *controller = GTK_EVENT_CONTROLLER(
+        g_list_model_get_item(controllers, i));
+    if (GTK_IS_EVENT_CONTROLLER_KEY(controller) &&
+        gtk_event_controller_get_propagation_phase(controller) ==
+            GTK_PHASE_CAPTURE) {
+      found = true;
+    }
+    g_object_unref(controller);
+    if (found) {
+      break;
+    }
+  }
+  g_object_unref(controllers);
+  return found;
+}
+
 static void test_headless_cycle(void) {
   GError *error = NULL;
   char *dir = g_dir_make_tmp("lyroll-e2e-XXXXXX", &error);
@@ -116,6 +141,7 @@ static void test_headless_cycle(void) {
   Audio *audio = audio_new();
   assert(audio != NULL);
   Editor *ed = editor_new(audio, lib, db);
+  assert(editor_captures_keys_from_root(ed));
   assert(editor_open_song(ed, &song));
 
   /* Author at 0.25x, the slow pass the docs describe. */

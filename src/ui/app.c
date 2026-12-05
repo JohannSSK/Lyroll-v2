@@ -5,9 +5,7 @@
 #include "library/library.h"
 #include "timing/timing.h"
 #include "ui/editor.h"
-#include "ui/lyric_render.h"
 #include "ui/song_list.h"
-#include "widget/lyric_widget.h"
 
 #include <string.h>
 
@@ -22,7 +20,6 @@ struct App {
   Library *library;
   Audio *audio;
 
-  LyricWidget *widget;
   char *open_song_id;
   char *db_error;
 };
@@ -78,10 +75,6 @@ void app_open_song(App *self, const char *song_id) {
   song_record_clear(&song);
 
   song_list_select(self->song_list, song_id);
-  if (self->widget != NULL) {
-    lyric_widget_set_buffer(self->widget, editor_buffer(self->editor));
-    lyric_widget_follow(self->widget, self->audio);
-  }
   if (!opened) {
     /* The editor already explained why; keep the selection so the user can
      * see which song failed. */
@@ -207,30 +200,13 @@ static void on_song_selected(void *user_data, const char *song_id) {
   app_open_song(user_data, song_id);
 }
 
-/* ---- widget / save --------------------------------------------------- */
-
-static void sync_widget(App *self) {
-  if (self->widget != NULL) {
-    lyric_widget_set_buffer(self->widget, editor_buffer(self->editor));
-  }
-}
+/* ---- save ------------------------------------------------------------ */
 
 static void on_editor_dirty(void *user_data) {
   App *self = user_data;
   if (editor_has_song(self->editor)) {
     (void)editor_save(self->editor); /* autosave on every change */
   }
-  sync_widget(self);
-}
-
-static void on_widget_requested(void *user_data) {
-  App *self = user_data;
-  if (self->widget == NULL) {
-    return;
-  }
-  sync_widget(self);
-  lyric_widget_follow(self->widget, self->audio);
-  lyric_widget_toggle(self->widget);
 }
 
 /* ---- window ---------------------------------------------------------- */
@@ -246,10 +222,13 @@ static gboolean on_close_requested(GtkWindow *window, gpointer user_data) {
 
 static void add_actions(App *self) {
   static const gchar *const app_shortcuts[][2] = {
-      {"save", "<primary>s"},       {"toggle-play", "<primary>space"},
-      {"rate-slower", "<primary>Down"}, {"rate-faster", "<primary>Up"},
-      {"back", "<primary>Left"},     {"forward", "<primary>Right"},
-      {"toggle-widget", "<primary>w"}, {NULL, NULL},
+      {"save", "<primary>s"},
+      {"toggle-play", "<primary>space"},
+      {"rate-slower", "<primary>Down"},
+      {"rate-faster", "<primary>Up"},
+      {"back", "<primary>Left"},
+      {"forward", "<primary>Right"},
+      {NULL, NULL},
   };
   for (size_t i = 0; app_shortcuts[i][0] != NULL; i++) {
     const char *name = app_shortcuts[i][0];
@@ -304,13 +283,6 @@ static void on_forward_action(GSimpleAction *action, GVariant *param,
   editor_seek_relative(((App *)user_data)->editor, 5000);
 }
 
-static void on_widget_action(GSimpleAction *action, GVariant *param,
-                             gpointer user_data) {
-  (void)action;
-  (void)param;
-  on_widget_requested(user_data);
-}
-
 static void install_window_actions(App *self) {
   /* Designated initialisers keep -Wmissing-field-initializers quiet and make
    * the unused GActionEntry fields explicit. */
@@ -321,7 +293,6 @@ static void install_window_actions(App *self) {
       {.name = "rate-faster", .activate = on_faster_action},
       {.name = "back", .activate = on_back_action},
       {.name = "forward", .activate = on_forward_action},
-      {.name = "toggle-widget", .activate = on_widget_action},
   };
   /* Actions belong to the window so they only fire while it has focus. */
   GSimpleActionGroup *group = g_simple_action_group_new();
@@ -355,7 +326,6 @@ App *app_new(GtkApplication *gtk_app) {
 
   self->editor = editor_new(self->audio, self->library, self->db);
   editor_set_dirty_callback(self->editor, on_editor_dirty, self);
-  editor_set_widget_callback(self->editor, on_widget_requested, self);
 
   self->split = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
   gtk_paned_set_start_child(GTK_PANED(self->split),
@@ -371,8 +341,6 @@ App *app_new(GtkApplication *gtk_app) {
   gtk_window_set_child(GTK_WINDOW(self->window), self->split);
   g_signal_connect(self->window, "close-request",
                    G_CALLBACK(on_close_requested), self);
-
-  self->widget = lyric_widget_new(gtk_app);
 
   install_window_actions(self);
   add_actions(self);
@@ -398,7 +366,6 @@ void app_free(App *self) {
   if (editor_has_song(self->editor)) {
     (void)editor_save(self->editor);
   }
-  lyric_widget_free(self->widget);
   editor_free(self->editor);
   song_list_free(self->song_list);
   if (self->audio != NULL) {

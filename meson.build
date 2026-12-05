@@ -73,10 +73,7 @@ audio_lib = static_library(
   dependencies: [glib, gst],
 )
 
-# GTK layers. The widget may use gtk4-layer-shell when it is installed; it is
-# optional and the build stays green without it.
-layer_shell = dependency('gtk4-layer-shell-0', required: false)
-
+# GTK layers.
 ui_lib = static_library(
   'lyroll_ui',
   [
@@ -84,12 +81,10 @@ ui_lib = static_library(
     'src/ui/editor.c',
     'src/ui/lyric_render.c',
     'src/ui/song_list.c',
-    'src/widget/lyric_widget.c',
   ],
   include_directories: inc,
-  dependencies: [gtk, glib, libm, layer_shell],
+  dependencies: [gtk, glib, libm],
   link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib],
-  c_args: layer_shell.found() ? ['-DLYROLL_HAVE_LAYER_SHELL=1'] : [],
 )
 
 executable(

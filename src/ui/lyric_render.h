@@ -8,10 +8,9 @@
 /* Draws the lyric text: revealed letters in the foreground colour, the
  * current letter/word highlighted, unrevealed letters dimmed.
  *
- * The widget owns no lyric data. The player pushes a snapshot with
- * lyric_render_set_text() and the song time with lyric_render_set_time(); the
- * widget rebuilds the LyricView itself so that memory management stays in one
- * place. It is used identically by the main window and the display widget. */
+ * The renderer owns a copy of lyric data. The Editor supplies that snapshot
+ * and the current song time; the renderer rebuilds the LyricView itself so
+ * memory management stays in one place. */
 
 typedef struct LyricRender LyricRender;
 
@@ -19,8 +18,8 @@ LyricRender *lyric_render_new(void);
 void lyric_render_free(LyricRender *render);
 GtkWidget *lyric_render_widget(LyricRender *render);
 
-/* Replace the lyrics. `lb` is copied; the widget never touches the player's
- * buffer. An empty buffer shows `empty_text`. */
+/* Replace the lyrics. `lb` is copied; the renderer never touches the
+ * Editor's buffer. An empty buffer shows `empty_text`. */
 void lyric_render_set_buffer(LyricRender *render, const LyricBuffer *lb);
 void lyric_render_set_empty_text(LyricRender *render, const char *text);
 
@@ -37,6 +36,6 @@ void lyric_render_set_font_size(LyricRender *render, double points);
 void lyric_render_set_granularity(LyricRender *render,
                                   LyrollGranularity granularity);
 
-/* The most recent layout, for tests and for the widget to mirror. NULL-free:
- * returns the internal view; do not free it. */
+/* The most recent layout, for tests and inspection. Returns the internal
+ * view; do not free it. */
 const LyricView *lyric_render_view(const LyricRender *render);
