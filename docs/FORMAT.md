@@ -37,11 +37,12 @@ ghost text, and the user types over them at their own pace.
 - The text is the `.lrc`'s. Only the **time of each key press** is stored, as
   `raw_time_ms` and `corrected_time_ms`.
 - Every character is taken in order, including the `'\n'` between lines, so
-  Enter is typed like any other key. Backspace un-types the last one.
-- Ordinary key presses advance one character. Alt+Right completes the rest of
-  the current word, or skips intervening whitespace and completes the next
-  word; those characters share the current song time. A take that stops halfway
-  stores exactly what was entered.
+  Enter is typed like any other key. Backspace or plain Left un-types the last
+  character; Alt+Left un-types the previous word and adjacent whitespace.
+- Ordinary key presses or plain Right advance one character. Alt+Right completes
+  the rest of the current word, or skips intervening whitespace and completes
+  the next word; those characters share the current song time. A take that
+  stops halfway stores exactly what was entered.
 - If typing outlives the song, the remainder collapses to the song's end, so
   the result never runs past the audio. Typing ahead of the audio keeps the
   real (earlier) times, so a fast typist is stored at their own pace.
@@ -58,7 +59,7 @@ about which row wins.
 
 | column | meaning | range |
 |---|---|---|
-| `timing_offset_ms` | letters appear this many ms earlier than typed | -500 … 500 |
+| `timing_offset_ms` | shifts letter appearance (positive earlier, negative later) | -5000 … 5000 |
 | `lyric_max_lines` | lines kept on screen in the editor | 1 … 8 |
 | `editor_font_size` | lyric text size in the editor, points | 8 … 96 |
 | `default_rate` | playback rate a song starts at | 0.25 … 2.0 |

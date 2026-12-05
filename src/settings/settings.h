@@ -13,9 +13,9 @@
  * dialog that edits this lives in ui/settings_dialog. */
 
 typedef struct {
-  /* Letters appear this many song-ms EARLIER than they were typed. One knob
-   * covers typing lag and output latency; it is tuned by ear. May be
-   * negative (letters appear later than typed). */
+  /* Shift displayed/revealed letter times from the raw typing times. Positive
+   * values make letters appear earlier; negative values make them appear
+   * later. One knob covers typing lag and output latency, tuned by ear. */
   LyrollTimeMs timing_offset_ms;
 
   /* Lines the lyric stage keeps on screen. */
@@ -60,8 +60,8 @@ typedef struct {
 
 /* Bounds. The dialog clamps to these and the database refuses values outside
  * them, so a hand-edited or corrupted database cannot produce a broken UI. */
-#define SETTINGS_OFFSET_MIN_MS (-500)
-#define SETTINGS_OFFSET_MAX_MS 500
+#define SETTINGS_OFFSET_MIN_MS (-5000)
+#define SETTINGS_OFFSET_MAX_MS 5000
 #define SETTINGS_LINES_MIN 1
 #define SETTINGS_LINES_MAX 8
 #define SETTINGS_FONT_MIN 8.0
