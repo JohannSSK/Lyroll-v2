@@ -15,3 +15,6 @@
 .vscode/
 .idea/
 *.swp
+
+# private dependency prefix and build helpers (see docs/BUILDING-SANDBOX.md)
+/.deps/

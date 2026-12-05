@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Typed characters with the song time at which each was typed.
- * Pure C: no Raylib, GTK or GStreamer. This module must survive all stages.
+ * Pure C: no GTK, GStreamer or SQLite. This module must survive all stages.
  *
  * raw_time_ms is song time as reported by the audio engine (the position
  * spike confirmed it is song time, so no rate conversion is needed).

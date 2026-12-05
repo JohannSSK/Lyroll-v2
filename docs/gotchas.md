@@ -32,6 +32,30 @@ wall-clock time, timestamps must be converted by the rate before storing.
 Do not build the UI until this is answered — a wrong choice here means
 silently drifting lyrics that only show up after the app is done.
 
+### Duration is unknown right after preroll
+
+`audio_open()` prerolls to PAUSED and then queries the length. Some demuxers
+(and the mpg123 path) only answer that query after the pipeline has actually
+run, so the first query returns -1 and the song list shows "no duration".
+
+Fix (already in `audio.c`): try once after preroll, then cache the value and
+retry lazily from `audio_duration_ms()` until it is known. Never overwrite a
+known length with -1. At import time `library_import()` asks
+`GstDiscoverer` instead, which reads the container metadata without decoding
+and gets it right immediately.
+
+The exception is a stream with no length metadata at all (raw mp3 frames
+without a Xing/LAME header): that genuinely has no duration until it plays to
+the end. It is not a bug.
+
+### A file that "looks like" an mp3 may have no length
+
+An mp3 written frame-by-frame with no Xing/VBR header has no total-sample
+count. `GstDiscoverer` still reports a duration for it (it counts frames), but
+`gst_element_query_duration` on the playing pipeline does not. When generating
+test fixtures, a WAV has an exact length in its header and avoids the whole
+problem.
+
 ## Widget / layer-shell
 
 ### Layer-shell is per-output
@@ -45,11 +69,34 @@ gtk4-layer-shell supports wlroots-based compositors (Hyprland, Sway) and
 some others, but not GNOME's Mutter. Not a problem on Hyprland, but it is
 the reason Libadwaita and this app are a bad mix (see DECISIONS.md).
 
+### The widget must exist without layer-shell
+
+gtk4-layer-shell is optional at build time (`dependency(..., required:
+false)`). The widget falls back to an undecorated, always-on-top window that
+still never takes focus. Do not make it required: then the app would not build
+on GNOME-only systems or on distros that do not package the library.
+
 ### Layer-shell + keyboard
 
 A display-only lyric widget should not take keyboard focus. Set keyboard
 interactivity mode to none on the surface. All typing happens in the main
 window.
+
+## GTK
+
+### GtkWidgetPaintable has nothing to paint when no frame was produced
+
+On a headless backend (Broadway with no browser attached) GTK may never
+produce a frame, and `gdk_paintable_snapshot()` then yields an empty node, so
+`gsk_renderer_render_texture()` asserts. It is not a bug in the widget tree.
+Screenshot the widget through a real client, or render the child widget
+directly. Do not add workarounds to the app for this.
+
+### Build-time detect an optional dependency
+
+`dependency('gtk4-layer-shell-0', required: false)` returns a not-found
+dependency you can test with `.found()` before adding a `-D` define. Pass the
+define through `c_args:` on the library that needs it, not globally.
 
 ## Build / tooling
 

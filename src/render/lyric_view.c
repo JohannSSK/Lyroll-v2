@@ -1,0 +1,212 @@
+#include "render/lyric_view.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* One line of the song: character range [start_char, end_char) and the same
+ * range as byte offsets into the UTF-8 string. '\n' is not part of a line. */
+typedef struct {
+  size_t start_char;
+  size_t end_char;
+  size_t start_byte;
+  size_t end_byte;
+} Line;
+
+LyricViewParams lyric_view_default_params(void) {
+  LyricViewParams p = {
+      .max_lines = 4,
+      .granularity = LYROLL_GRANULARITY_LETTER,
+  };
+  return p;
+}
+
+/* Length in bytes of one UTF-8 sequence starting at s[0], or 1 when the
+ * leading byte is malformed. Never reads past the NUL. */
+static size_t utf8_seq_len(const char *s) {
+  const unsigned char c = (unsigned char)s[0];
+  if (c == 0) {
+    return 0;
+  }
+  size_t len = 1;
+  if ((c & 0xE0u) == 0xC0u) {
+    len = 2;
+  } else if ((c & 0xF0u) == 0xE0u) {
+    len = 3;
+  } else if ((c & 0xF8u) == 0xF0u) {
+    len = 4;
+  }
+  for (size_t i = 1; i < len; i++) {
+    if (s[i] == '\0') {
+      return i; /* truncated sequence: take what is there */
+    }
+  }
+  return len;
+}
+
+size_t lyric_view_bytes_for_chars(const char *utf8, size_t n_chars) {
+  if (utf8 == NULL) {
+    return 0;
+  }
+  size_t byte = 0;
+  for (size_t chars = 0; chars < n_chars && utf8[byte] != '\0'; chars++) {
+    byte += utf8_seq_len(utf8 + byte);
+  }
+  return byte;
+}
+
+void lyric_view_clear(LyricView *view) {
+  if (view == NULL) {
+    return;
+  }
+  free(view->lines);
+  *view = (LyricView){0};
+}
+
+size_t lyric_view_line_of_char(const LyricBuffer *lb, size_t char_index) {
+  if (lb == NULL || char_index == 0) {
+    return 0;
+  }
+  size_t line = 0;
+  /* Count the newlines strictly before char_index; a '\n' belongs to the
+   * line it terminates. */
+  size_t end = char_index;
+  if (end > lb->len) {
+    end = lb->len;
+  }
+  for (size_t i = 0; i < end; i++) {
+    if (lb->items[i].codepoint == '\n') {
+      line++;
+    }
+  }
+  return line;
+}
+
+/* Split the buffer into lines. Returns the line count (>= 1) and stores a
+ * malloc'd array in *out, or 0 on out-of-memory. */
+static size_t split_lines(const LyricBuffer *lb, const char *utf8, Line **out) {
+  size_t count = 1;
+  for (size_t i = 0; i < lb->len; i++) {
+    if (lb->items[i].codepoint == '\n') {
+      count++;
+    }
+  }
+  Line *lines = calloc(count, sizeof *lines);
+  if (lines == NULL) {
+    return 0;
+  }
+
+  size_t line = 0;
+  size_t byte = 0;
+  lines[0].start_char = 0;
+  lines[0].start_byte = 0;
+  for (size_t i = 0; i < lb->len; i++) {
+    const size_t len = lyric_view_bytes_for_chars(utf8 + byte, 1);
+    if (lb->items[i].codepoint == '\n') {
+      lines[line].end_char = i;
+      lines[line].end_byte = byte;
+      line++;
+      lines[line].start_char = i + 1;
+      lines[line].start_byte = byte + len;
+    }
+    byte += len;
+  }
+  lines[line].end_char = lb->len;
+  lines[line].end_byte = byte;
+  *out = lines;
+  return count;
+}
+
+/* Byte span of the highlight for the letter at index, widened to the word or
+ * line that contains it. */
+static LyricSpan highlight_span(const LyricBuffer *lb, const char *utf8,
+                                size_t index,
+                                LyrollGranularity granularity) {
+  LyricSpan span = {0, 0};
+  if (index >= lb->len) {
+    return span;
+  }
+  size_t first = index;
+  size_t last = index; /* inclusive */
+  if (granularity != LYROLL_GRANULARITY_LETTER) {
+    while (first > 0) {
+      const uint32_t prev = lb->items[first - 1].codepoint;
+      if (prev == '\n') {
+        break;
+      }
+      const bool word_break = granularity == LYROLL_GRANULARITY_WORD &&
+                              (prev == ' ' || prev == '\t');
+      if (word_break) {
+        break;
+      }
+      first--;
+    }
+    while (last + 1 < lb->len) {
+      const uint32_t next = lb->items[last + 1].codepoint;
+      if (next == '\n') {
+        break;
+      }
+      if (granularity == LYROLL_GRANULARITY_WORD &&
+          (next == ' ' || next == '\t')) {
+        break;
+      }
+      last++;
+    }
+  }
+  span.start_byte = lyric_view_bytes_for_chars(utf8, first);
+  span.end_byte = lyric_view_bytes_for_chars(utf8, last + 1);
+  return span;
+}
+
+bool lyric_view_build(const LyricBuffer *lb, const char *utf8,
+                      LyrollTimeMs t_ms, const LyricViewParams *params,
+                      LyricView *view) {
+  if (lb == NULL || utf8 == NULL || params == NULL || view == NULL) {
+    return false;
+  }
+  *view = (LyricView){0};
+  view->highlight_index = (size_t)-1;
+
+  const size_t revealed = lb_visible_count(lb, t_ms);
+  view->complete = (revealed == lb->len);
+  view->revealed.start_byte = 0;
+  view->revealed.end_byte = lyric_view_bytes_for_chars(utf8, revealed);
+  if (revealed > 0) {
+    view->highlight_index = revealed - 1;
+    view->highlight = highlight_span(lb, utf8, revealed - 1,
+                                     params->granularity);
+  }
+
+  Line *all = NULL;
+  const size_t total = split_lines(lb, utf8, &all);
+  if (total == 0) {
+    return false;
+  }
+  view->total_lines = total;
+
+  /* Scroll so the current line sits in the last visible slot. */
+  const size_t current = lyric_view_line_of_char(lb, revealed);
+  const size_t max_lines = (params->max_lines == 0) ? 1 : params->max_lines;
+  size_t first = 0;
+  if (current + 1 > max_lines) {
+    first = current + 1 - max_lines;
+  }
+  size_t shown = total - first;
+  if (shown > max_lines) {
+    shown = max_lines;
+  }
+
+  view->lines = calloc(shown, sizeof *view->lines);
+  if (view->lines == NULL) {
+    free(all);
+    return false;
+  }
+  for (size_t i = 0; i < shown; i++) {
+    const Line *src = &all[first + i];
+    view->lines[i].start_byte = src->start_byte;
+    view->lines[i].end_byte = src->end_byte;
+  }
+  view->line_count = shown;
+  view->first_line = first;
+  free(all);
+  return true;
+}

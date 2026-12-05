@@ -1,0 +1,421 @@
+#include "ui/app.h"
+
+#include "audio/audio.h"
+#include "db/db.h"
+#include "library/library.h"
+#include "timing/timing.h"
+#include "ui/editor.h"
+#include "ui/lyric_render.h"
+#include "ui/song_list.h"
+#include "widget/lyric_widget.h"
+
+#include <string.h>
+
+struct App {
+  GtkApplication *gtk_app; /* borrowed */
+  GtkWidget *window;
+  GtkWidget *split;
+  SongList *song_list;
+  Editor *editor;
+
+  Db *db;
+  Library *library;
+  Audio *audio;
+
+  LyricWidget *widget;
+  char *open_song_id;
+  char *db_error;
+};
+
+Editor *app_editor(App *self) {
+  g_return_val_if_fail(self != NULL, NULL);
+  return self->editor;
+}
+
+/* ---- library --------------------------------------------------------- */
+
+void app_refresh_library(App *self) {
+  SongRecord *songs = NULL;
+  size_t count = 0;
+  if (!db_list_songs(self->db, &songs, &count)) {
+    song_list_set_songs(self->song_list, NULL, 0, NULL);
+    song_list_set_placeholder(self->song_list,
+                              "The database could not be read.");
+    return;
+  }
+  song_list_set_songs(self->song_list, songs, count, self->open_song_id);
+  if (count == 0) {
+    song_list_set_placeholder(
+        self->song_list,
+        "No songs yet.\nUse Import… to add an mp3 from your computer.");
+  }
+  song_records_free(songs, count);
+}
+
+/* ---- opening a song -------------------------------------------------- */
+
+void app_open_song(App *self, const char *song_id) {
+  if (song_id == NULL) {
+    return;
+  }
+  if (self->open_song_id != NULL && strcmp(self->open_song_id, song_id) == 0) {
+    return;
+  }
+  /* Persist the previous song before letting go of it. */
+  if (editor_has_song(self->editor)) {
+    (void)editor_save(self->editor);
+  }
+
+  SongRecord song = {0};
+  const DbStatus status = db_get_song(self->db, song_id, &song);
+  if (status != DB_OK) {
+    song_record_clear(&song);
+    return;
+  }
+  const bool opened = editor_open_song(self->editor, &song);
+  g_free(self->open_song_id);
+  self->open_song_id = g_strdup(song_id);
+  song_record_clear(&song);
+
+  song_list_select(self->song_list, song_id);
+  if (self->widget != NULL) {
+    lyric_widget_set_buffer(self->widget, editor_buffer(self->editor));
+    lyric_widget_follow(self->widget, self->audio);
+  }
+  if (!opened) {
+    /* The editor already explained why; keep the selection so the user can
+     * see which song failed. */
+    return;
+  }
+}
+
+/* ---- import / remove ------------------------------------------------- */
+
+static void on_import_complete(GObject *source, GAsyncResult *result,
+                               gpointer user_data) {
+  App *self = user_data;
+  GError *error = NULL;
+  GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result,
+                                            &error);
+  if (file == NULL) {
+    if (error != NULL && !g_error_matches(error, GTK_DIALOG_ERROR,
+                                          GTK_DIALOG_ERROR_DISMISSED) &&
+        !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+      GtkAlertDialog *alert = gtk_alert_dialog_new(
+          "The file chooser failed: %s", error->message);
+      gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+      g_object_unref(alert);
+    }
+    g_clear_error(&error);
+    return;
+  }
+
+  char *path = g_file_get_path(file);
+  g_object_unref(file);
+  if (path == NULL) {
+    return;
+  }
+
+  GError *import_error = NULL;
+  char *id = library_import(self->library, path, &import_error);
+  g_free(path);
+  if (id == NULL) {
+    GtkAlertDialog *alert =
+        gtk_alert_dialog_new("Import failed: %s",
+                             import_error != NULL ? import_error->message
+                                                  : "unknown error");
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+    g_clear_error(&import_error);
+    return;
+  }
+  app_refresh_library(self);
+  app_open_song(self, id);
+  g_free(id);
+}
+
+static void on_import_requested(void *user_data) {
+  App *self = user_data;
+  GtkFileDialog *dialog = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dialog, "Import an mp3");
+  GtkFileFilter *filter = gtk_file_filter_new();
+  gtk_file_filter_set_name(filter, "Audio files");
+  gtk_file_filter_add_mime_type(filter, "audio/mpeg");
+  gtk_file_filter_add_pattern(filter, "*.mp3");
+  GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+  g_list_store_append(filters, filter);
+  gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+  gtk_file_dialog_set_default_filter(dialog, filter);
+  gtk_file_dialog_open(dialog, GTK_WINDOW(self->window), NULL,
+                       on_import_complete, self);
+  g_object_unref(filters);
+  g_object_unref(filter);
+  g_object_unref(dialog);
+}
+
+static void on_remove_confirmed(GObject *source, GAsyncResult *result,
+                                gpointer user_data) {
+  App *self = user_data;
+  GError *error = NULL;
+  const int choice = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source),
+                                                    result, &error);
+  const char *song_id = g_object_get_data(source, "song-id");
+  if (choice == 1 && song_id != NULL) {
+    GError *remove_error = NULL;
+    if (!library_remove(self->library, song_id, &remove_error)) {
+      GtkAlertDialog *alert =
+          gtk_alert_dialog_new("Remove failed: %s",
+                               remove_error != NULL ? remove_error->message
+                                                    : "unknown error");
+      gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+      g_object_unref(alert);
+      g_clear_error(&remove_error);
+      return;
+    }
+    if (self->open_song_id != NULL &&
+        strcmp(self->open_song_id, song_id) == 0) {
+      editor_close_song(self->editor);
+      g_clear_pointer(&self->open_song_id, g_free);
+    }
+    app_refresh_library(self);
+  }
+  g_clear_error(&error);
+}
+
+static void on_remove_requested(void *user_data, const char *song_id) {
+  App *self = user_data;
+  SongRecord song = {0};
+  if (db_get_song(self->db, song_id, &song) != DB_OK) {
+    song_record_clear(&song);
+    return;
+  }
+  const char *title = song.title != NULL ? song.title : "this song";
+  GtkAlertDialog *alert =
+      gtk_alert_dialog_new("Remove “%s” and its lyrics?", title);
+  const char *buttons[] = {"Cancel", "Remove", NULL};
+  gtk_alert_dialog_set_buttons(alert, buttons);
+  gtk_alert_dialog_set_cancel_button(alert, 0);
+  gtk_alert_dialog_set_default_button(alert, 0);
+  g_object_set_data_full(G_OBJECT(alert), "song-id", g_strdup(song_id), g_free);
+  gtk_alert_dialog_choose(alert, GTK_WINDOW(self->window), NULL,
+                          on_remove_confirmed, self);
+  g_object_unref(alert);
+  song_record_clear(&song);
+}
+
+static void on_song_selected(void *user_data, const char *song_id) {
+  app_open_song(user_data, song_id);
+}
+
+/* ---- widget / save --------------------------------------------------- */
+
+static void sync_widget(App *self) {
+  if (self->widget != NULL) {
+    lyric_widget_set_buffer(self->widget, editor_buffer(self->editor));
+  }
+}
+
+static void on_editor_dirty(void *user_data) {
+  App *self = user_data;
+  if (editor_has_song(self->editor)) {
+    (void)editor_save(self->editor); /* autosave on every change */
+  }
+  sync_widget(self);
+}
+
+static void on_widget_requested(void *user_data) {
+  App *self = user_data;
+  if (self->widget == NULL) {
+    return;
+  }
+  sync_widget(self);
+  lyric_widget_follow(self->widget, self->audio);
+  lyric_widget_toggle(self->widget);
+}
+
+/* ---- window ---------------------------------------------------------- */
+
+static gboolean on_close_requested(GtkWindow *window, gpointer user_data) {
+  (void)window;
+  App *self = user_data;
+  if (editor_has_song(self->editor)) {
+    (void)editor_save(self->editor);
+  }
+  return FALSE; /* let the default handler destroy the window */
+}
+
+static void add_actions(App *self) {
+  static const gchar *const app_shortcuts[][2] = {
+      {"save", "<primary>s"},       {"toggle-play", "<primary>space"},
+      {"rate-slower", "<primary>Down"}, {"rate-faster", "<primary>Up"},
+      {"back", "<primary>Left"},     {"forward", "<primary>Right"},
+      {"toggle-widget", "<primary>w"}, {NULL, NULL},
+  };
+  for (size_t i = 0; app_shortcuts[i][0] != NULL; i++) {
+    const char *name = app_shortcuts[i][0];
+    const char *accels[] = {app_shortcuts[i][1], NULL};
+    gtk_application_set_accels_for_action(self->gtk_app,
+                                          g_strdup_printf("win.%s", name),
+                                          accels);
+  }
+}
+
+static void on_save_action(GSimpleAction *action, GVariant *param,
+                           gpointer user_data) {
+  (void)action;
+  (void)param;
+  App *self = user_data;
+  (void)editor_save(self->editor);
+}
+
+static void on_toggle_play_action(GSimpleAction *action, GVariant *param,
+                                  gpointer user_data) {
+  (void)action;
+  (void)param;
+  App *self = user_data;
+  editor_toggle_play(self->editor);
+}
+
+static void on_slower_action(GSimpleAction *action, GVariant *param,
+                             gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_step_rate(((App *)user_data)->editor, -1);
+}
+
+static void on_faster_action(GSimpleAction *action, GVariant *param,
+                             gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_step_rate(((App *)user_data)->editor, +1);
+}
+
+static void on_back_action(GSimpleAction *action, GVariant *param,
+                           gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_seek_relative(((App *)user_data)->editor, -5000);
+}
+
+static void on_forward_action(GSimpleAction *action, GVariant *param,
+                              gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_seek_relative(((App *)user_data)->editor, 5000);
+}
+
+static void on_widget_action(GSimpleAction *action, GVariant *param,
+                             gpointer user_data) {
+  (void)action;
+  (void)param;
+  on_widget_requested(user_data);
+}
+
+static void install_window_actions(App *self) {
+  /* Designated initialisers keep -Wmissing-field-initializers quiet and make
+   * the unused GActionEntry fields explicit. */
+  const GActionEntry entries[] = {
+      {.name = "save", .activate = on_save_action},
+      {.name = "toggle-play", .activate = on_toggle_play_action},
+      {.name = "rate-slower", .activate = on_slower_action},
+      {.name = "rate-faster", .activate = on_faster_action},
+      {.name = "back", .activate = on_back_action},
+      {.name = "forward", .activate = on_forward_action},
+      {.name = "toggle-widget", .activate = on_widget_action},
+  };
+  /* Actions belong to the window so they only fire while it has focus. */
+  GSimpleActionGroup *group = g_simple_action_group_new();
+  g_action_map_add_action_entries(G_ACTION_MAP(group), entries,
+                                  G_N_ELEMENTS(entries), self);
+  gtk_widget_insert_action_group(self->window, "win", G_ACTION_GROUP(group));
+  g_object_unref(group);
+}
+
+App *app_new(GtkApplication *gtk_app) {
+  g_return_val_if_fail(GTK_IS_APPLICATION(gtk_app), NULL);
+  App *self = g_new0(App, 1);
+  self->gtk_app = gtk_app;
+
+  self->db = db_open_default();
+  if (self->db == NULL) {
+    self->db_error = g_strdup("Could not open the Lyroll database.");
+  } else {
+    self->library = library_open(self->db, NULL);
+    self->audio = audio_new();
+  }
+  if (self->library == NULL || self->audio == NULL) {
+    if (self->db_error == NULL) {
+      self->db_error = g_strdup("Could not start the audio engine.");
+    }
+  }
+
+  self->song_list = song_list_new();
+  song_list_set_callbacks(self->song_list, on_song_selected,
+                          on_import_requested, on_remove_requested, self);
+
+  self->editor = editor_new(self->audio, self->library, self->db);
+  editor_set_dirty_callback(self->editor, on_editor_dirty, self);
+  editor_set_widget_callback(self->editor, on_widget_requested, self);
+
+  self->split = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+  gtk_paned_set_start_child(GTK_PANED(self->split),
+                            song_list_widget(self->song_list));
+  gtk_paned_set_end_child(GTK_PANED(self->split), editor_widget(self->editor));
+  gtk_paned_set_position(GTK_PANED(self->split), 300);
+  gtk_paned_set_shrink_start_child(GTK_PANED(self->split), FALSE);
+  gtk_paned_set_resize_start_child(GTK_PANED(self->split), FALSE);
+
+  self->window = gtk_application_window_new(gtk_app);
+  gtk_window_set_title(GTK_WINDOW(self->window), "Lyroll");
+  gtk_window_set_default_size(GTK_WINDOW(self->window), 1080, 640);
+  gtk_window_set_child(GTK_WINDOW(self->window), self->split);
+  g_signal_connect(self->window, "close-request",
+                   G_CALLBACK(on_close_requested), self);
+
+  self->widget = lyric_widget_new(gtk_app);
+
+  install_window_actions(self);
+  add_actions(self);
+
+  if (self->db_error != NULL) {
+    song_list_set_placeholder(self->song_list, self->db_error);
+    song_list_set_removable(self->song_list, false);
+  } else {
+    app_refresh_library(self);
+    if (self->db == NULL) {
+      song_list_set_removable(self->song_list, false);
+    }
+  }
+
+  gtk_window_present(GTK_WINDOW(self->window));
+  return self;
+}
+
+void app_free(App *self) {
+  if (self == NULL) {
+    return;
+  }
+  if (editor_has_song(self->editor)) {
+    (void)editor_save(self->editor);
+  }
+  lyric_widget_free(self->widget);
+  editor_free(self->editor);
+  song_list_free(self->song_list);
+  if (self->audio != NULL) {
+    audio_free(self->audio);
+  }
+  if (self->library != NULL) {
+    library_free(self->library);
+  }
+  if (self->db != NULL) {
+    db_close(self->db);
+  }
+  g_free(self->open_song_id);
+  g_free(self->db_error);
+  g_free(self);
+}
+
+GtkWindow *app_window(App *self) {
+  g_return_val_if_fail(self != NULL, NULL);
+  return GTK_WINDOW(self->window);
+}

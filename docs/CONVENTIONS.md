@@ -28,7 +28,10 @@ fix one of them.
   `core/` must survive every stage unchanged.
 - `db/`, `library/`: GLib/GIO (+ SQLite). No UI.
 - `audio/`: GStreamer. **No GStreamer types in `audio.h`.**
-- `ui/`, `render/`, `widget/`: GTK. Only these include GTK.
+- `render/`: layout maths for the lyric stage. Pure C on top of `core/`; no
+  GTK, so the same numbers drive the window and the display widget and can be
+  tested headlessly.
+- `ui/`, `widget/`: GTK. Only these include GTK.
 
 ## Errors and memory
 - Fallible functions return `bool` (or `DbStatus` where "not found" differs
@@ -46,9 +49,18 @@ fix one of them.
 ## Tests
 - `g_test` for anything that links GLib. `core/` tests stay plain `assert`
   so `core/` remains GLib-free.
-- Anything touching real audio, a window or relaunch behaviour is verified by
-  hand and says so.
+- Anything touching real audio or a window is driven from a test that does not
+  need a person: `tests/test_editor.c` imports a generated WAV, authors letters
+  through the real `Editor`, saves, reloads and replays. It builds GTK widgets
+  but never shows a window, so it runs headlessly; with no GDK display at all
+  it exits 77 and meson reports a skip.
+- A keystroke stamp may repeat when typing outruns the clock (at 0.25x, song
+  time advances a quarter as fast as the keyboard). Tests assert monotonic,
+  not strictly increasing.
 
 ## Threads
 - GStreamer callbacks run on streaming threads: never touch GTK from them.
   The audio tick runs on the main loop and polls the pipeline.
+- The audio tick is installed once per editor (`audio_set_tick`) and drives the
+  transport, the scrubber and the lyric clock; the display widget runs its own
+  small timer for the same purpose so it keeps working if the window closes.

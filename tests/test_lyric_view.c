@@ -1,0 +1,179 @@
+#undef NDEBUG /* asserts must stay active in every build type */
+
+#include "core/lyric_buffer.h"
+#include "render/lyric_view.h"
+
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void build(LyricBuffer *lb, const char *text) {
+  lb_init(lb);
+  for (const char *p = text; *p != '\0'; p++) {
+    lb_push(lb, (unsigned char)*p, 0);
+  }
+}
+
+static void set_times(LyricBuffer *lb, int64_t start, int64_t step) {
+  for (size_t i = 0; i < lb->len; i++) {
+    lb->items[i].corrected_time_ms = start + (int64_t)i * step;
+  }
+}
+
+static void test_bytes_for_chars(void) {
+  assert(lyric_view_bytes_for_chars("", 5) == 0);
+  assert(lyric_view_bytes_for_chars("abc", 0) == 0);
+  assert(lyric_view_bytes_for_chars("abc", 2) == 2);
+  /* 2 + 3 + 4 byte sequences, plus one ASCII character. */
+  assert(lyric_view_bytes_for_chars("\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80x",
+                                    4) == 10);
+  assert(lyric_view_bytes_for_chars("\xC3\xA9", 99) == 2);
+}
+
+static void test_line_of_char(void) {
+  LyricBuffer lb;
+  build(&lb, "one\ntwo\nthree");
+  assert(lyric_view_line_of_char(&lb, 0) == 0);
+  assert(lyric_view_line_of_char(&lb, 3) == 0); /* the 'o' of "one" */
+  assert(lyric_view_line_of_char(&lb, 4) == 1); /* the 't' of "two" */
+  assert(lyric_view_line_of_char(&lb, 8) == 2);
+  assert(lyric_view_line_of_char(&lb, 99) == 2); /* clamped */
+  lb_free(&lb);
+}
+
+static void test_nothing_revealed(void) {
+  LyricBuffer lb;
+  build(&lb, "hello");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricView view;
+  const LyricViewParams p = lyric_view_default_params();
+  assert(lyric_view_build(&lb, utf8, 0, &p, &view));
+  assert(view.line_count == 1);
+  assert(view.lines[0].start_byte == 0 && view.lines[0].end_byte == 5);
+  assert(view.revealed.start_byte == 0 && view.revealed.end_byte == 0);
+  assert(view.highlight_index == (size_t)-1);
+  assert(!view.complete);
+  lyric_view_clear(&view);
+  free(utf8);
+  lb_free(&lb);
+}
+
+static void test_partial_and_highlight(void) {
+  LyricBuffer lb;
+  build(&lb, "hello");
+  set_times(&lb, 100, 100); /* h=100 e=200 l=300 l=400 o=500 */
+  char *utf8 = lb_to_utf8(&lb);
+  LyricView view;
+  LyricViewParams p = lyric_view_default_params();
+  assert(lyric_view_build(&lb, utf8, 240, &p, &view));
+  assert(view.revealed.end_byte == 2); /* "he" */
+  assert(view.highlight_index == 1);
+  assert(view.highlight.start_byte == 1 && view.highlight.end_byte == 2);
+  assert(!view.complete);
+  lyric_view_clear(&view);
+
+  /* Word mode widens the highlight to the whole word. */
+  build(&lb, "hi there");
+  set_times(&lb, 100, 100);
+  free(utf8);
+  utf8 = lb_to_utf8(&lb);
+  p.granularity = LYROLL_GRANULARITY_WORD;
+  /* times: h=100 i=200 ' '=300 t=400 h=500 e=600 r=700 e=800.
+   * At 250, "hi" is revealed and the last revealed letter is 'i'. */
+  assert(lyric_view_build(&lb, utf8, 250, &p, &view));
+  assert(view.highlight_index == 1);
+  assert(view.highlight.start_byte == 0 && view.highlight.end_byte == 2);
+  lyric_view_clear(&view);
+  /* At 450 revealed is "hi t": the current letter is 't', and word mode
+   * covers the whole stored word "there" (not only its revealed part) so the
+   * highlight does not grow a character at a time. */
+  assert(lyric_view_build(&lb, utf8, 450, &p, &view));
+  assert(view.highlight_index == 3);
+  assert(view.highlight.start_byte == 3 && view.highlight.end_byte == 8);
+  /* At 850 every letter of "there" is revealed: the same span is current. */
+  assert(lyric_view_build(&lb, utf8, 850, &p, &view));
+  assert(view.highlight.start_byte == 3 && view.highlight.end_byte == 8);
+  lyric_view_clear(&view);
+  p.granularity = LYROLL_GRANULARITY_LINE;
+  assert(lyric_view_build(&lb, utf8, 500, &p, &view));
+  assert(view.highlight.start_byte == 0 && view.highlight.end_byte == 8);
+  lyric_view_clear(&view);
+  free(utf8);
+  lb_free(&lb);
+}
+
+static void test_scrolls_to_current_line(void) {
+  LyricBuffer lb;
+  build(&lb, "a\nb\nc\nd\ne\nf");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricView view;
+  LyricViewParams p = lyric_view_default_params();
+  p.max_lines = 3;
+
+  /* Nothing revealed: first three lines. */
+  assert(lyric_view_build(&lb, utf8, 0, &p, &view));
+  assert(view.total_lines == 6);
+  assert(view.line_count == 3 && view.first_line == 0);
+  assert(view.lines[0].start_byte == 0 && view.lines[0].end_byte == 1);
+  lyric_view_clear(&view);
+
+  /* Revealed through the 5th line ('e' is char 8, time 900): show c d e. */
+  assert(lyric_view_build(&lb, utf8, 900, &p, &view));
+  assert(view.line_count == 3 && view.first_line == 2);
+  assert(view.lines[2].start_byte == 8 && view.lines[2].end_byte == 9);
+  lyric_view_clear(&view);
+
+  /* End of the song: last three lines. */
+  assert(lyric_view_build(&lb, utf8, 10000, &p, &view));
+  assert(view.complete);
+  assert(view.first_line == 3);
+  assert(view.lines[2].start_byte == 10 && view.lines[2].end_byte == 11);
+  lyric_view_clear(&view);
+
+  free(utf8);
+  lb_free(&lb);
+}
+
+static void test_empty_buffer(void) {
+  LyricBuffer lb;
+  lb_init(&lb);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricView view;
+  const LyricViewParams p = lyric_view_default_params();
+  assert(lyric_view_build(&lb, utf8, 0, &p, &view));
+  assert(view.line_count == 1);
+  assert(view.lines[0].start_byte == 0 && view.lines[0].end_byte == 0);
+  assert(view.complete);
+  lyric_view_clear(&view);
+  free(utf8);
+  lb_free(&lb);
+}
+
+static void test_utf8_lines(void) {
+  /* é is two bytes; the highlight must not split the code point. */
+  LyricBuffer lb;
+  build(&lb, "\xC3\xA9\xC3\xA9x");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricView view;
+  const LyricViewParams p = lyric_view_default_params();
+  assert(lyric_view_build(&lb, utf8, 200, &p, &view));
+  assert(view.revealed.end_byte == 4);
+  assert(view.highlight.start_byte == 2 && view.highlight.end_byte == 4);
+  lyric_view_clear(&view);
+  free(utf8);
+  lb_free(&lb);
+}
+
+int main(void) {
+  test_bytes_for_chars();
+  test_line_of_char();
+  test_nothing_revealed();
+  test_partial_and_highlight();
+  test_scrolls_to_current_line();
+  test_empty_buffer();
+  test_utf8_lines();
+  return 0;
+}

@@ -1,0 +1,260 @@
+#undef NDEBUG /* asserts must stay active in every build type */
+
+/* End-to-end check of the parts that make the two authoring modes work:
+ *
+ *   import a file  ->  timestamp letters at 0.25x  ->  save
+ *   reload from disk -> replay at 1x -> the revealed text follows the stamps
+ *   seek backwards   -> the revealed text goes back with it (pure function)
+ *
+ * It uses a real GStreamer pipeline and a real SQLite file (both in a temporary
+ * directory) but no display: the Editor's GTK widgets are only constructed,
+ * never shown, so this can run under `meson test` on a headless machine. */
+
+#include "audio/audio.h"
+#include "db/db.h"
+#include "library/library.h"
+#include "render/lyric_view.h"
+#include "ui/editor.h"
+
+#include <gtk/gtk.h>
+
+#include <glib/gstdio.h>
+#include <math.h>
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+/* A short tone, written as a WAV: cheap to make and its length is always
+ * known to the demuxer, unlike a header-less mp3. */
+static char *write_test_wav(const char *dir) {
+  const int rate = 22050;
+  const int seconds = 6;
+  const int samples = rate * seconds;
+  char *path = g_build_filename(dir, "tone.wav", NULL);
+  FILE *f = fopen(path, "wb");
+  assert(f != NULL);
+
+  const guint32 data_bytes = (guint32)samples * 2;
+  const guint32 riff_bytes = 36 + data_bytes;
+  guint8 header[44] = {
+      'R',  'I',  'F',  'F', 0, 0, 0, 0, 'W',  'A',  'V',  'E',
+      'f',  'm',  't',  ' ', 16, 0, 0, 0, 1,   0,   1,   0,
+      0,    0,    0,    0,   0, 0, 0, 0, 2,   0,   16,  0,
+      'd',  'a',  't',  'a', 0, 0, 0, 0};
+  header[4] = (guint8)(riff_bytes & 0xFF);
+  header[5] = (guint8)((riff_bytes >> 8) & 0xFF);
+  header[6] = (guint8)((riff_bytes >> 16) & 0xFF);
+  header[7] = (guint8)((riff_bytes >> 24) & 0xFF);
+  header[24] = (guint8)(rate & 0xFF);
+  header[25] = (guint8)((rate >> 8) & 0xFF);
+  header[26] = (guint8)((rate >> 16) & 0xFF);
+  header[27] = (guint8)((rate >> 24) & 0xFF);
+  /* nAvgBytesPerSec = rate * block_align, then nBlockAlign = 2 (mono s16). */
+  header[28] = (guint8)((rate * 2) & 0xFF);
+  header[29] = (guint8)(((rate * 2) >> 8) & 0xFF);
+  header[30] = (guint8)(((rate * 2) >> 16) & 0xFF);
+  header[31] = (guint8)(((rate * 2) >> 24) & 0xFF);
+  header[32] = 2;
+  header[33] = 0;
+  header[40] = (guint8)(data_bytes & 0xFF);
+  header[41] = (guint8)((data_bytes >> 8) & 0xFF);
+  header[42] = (guint8)((data_bytes >> 16) & 0xFF);
+  header[43] = (guint8)((data_bytes >> 24) & 0xFF);
+  assert(fwrite(header, 1, sizeof header, f) == sizeof header);
+  for (int i = 0; i < samples; i++) {
+    /* A quiet 440 Hz tone; the content does not matter, only the length. */
+    const double t = (double)i / (double)rate;
+    const gint16 v = (gint16)(6000.0 * sin(2.0 * G_PI * 440.0 * t));
+    assert(fwrite(&v, sizeof v, 1, f) == 1);
+  }
+  assert(fclose(f) == 0);
+  return path;
+}
+
+/* Type `text` while the player runs at `rate`, pausing between keystrokes so
+ * every letter lands on its own song time. Pumps the main loop so the audio
+ * tick keeps the clock fresh, exactly as the real app does. */
+static void author(Editor *ed, const char *text, guint gap_ms) {
+  for (const char *c = text; *c != '\0'; c++) {
+    editor_type_codepoint(ed, (unsigned char)*c);
+    g_usleep((gulong)gap_ms * 1000);
+    while (g_main_context_iteration(NULL, FALSE)) {
+    }
+  }
+}
+
+/* The Editor builds GTK widgets, and GTK needs a display to initialise. A
+ * headless run uses a throwaway Broadway display when one is configured; the
+ * test never shows a window, so any backend works. */
+static void ensure_display(void) {
+  if (!gtk_init_check()) {
+    g_printerr("no GDK display available; skipping the editor cycle\n");
+    exit(77); /* meson reports this as a skip */
+  }
+}
+
+static void test_headless_cycle(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-e2e-XXXXXX", &error);
+  assert(dir != NULL);
+
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+  assert(song.duration_ms > 5000 && song.duration_ms < 7000);
+
+  Audio *audio = audio_new();
+  assert(audio != NULL);
+  Editor *ed = editor_new(audio, lib, db);
+  assert(editor_open_song(ed, &song));
+
+  /* Author at 0.25x, the slow pass the docs describe. */
+  editor_set_rate(ed, 0.25);
+  assert(editor_rate(ed) == 0.25);
+  editor_toggle_play(ed);
+  assert(editor_is_playing(ed));
+  author(ed, "one\ntwo", 110);
+
+  const LyricBuffer *lb = editor_buffer(ed);
+  assert(lb->len == 7);
+  /* At 0.25x a 110 ms gap advances song time by ~27 ms, so the stamps must be
+   * increasing and much smaller than the wall-clock gaps. */
+  for (size_t i = 1; i < lb->len; i++) {
+    assert(lb->items[i].raw_time_ms > lb->items[i - 1].raw_time_ms);
+  }
+  const LyrollTimeMs span = lb->items[lb->len - 1].raw_time_ms -
+                            lb->items[0].raw_time_ms;
+  assert(span > 0);
+  assert(span < (LyrollTimeMs)(6 * 110)); /* well under real time */
+
+  assert(editor_save(ed));
+  editor_close_song(ed);
+
+  /* Reload: the letters must survive a round trip through SQLite. */
+  SongRecord reloaded = {0};
+  assert(db_get_song(db, song_id, &reloaded) == DB_OK);
+  assert(editor_open_song(ed, &reloaded));
+  const LyricBuffer *back = editor_buffer(ed);
+  assert(back->len == 7);
+  char *text = lb_to_utf8(back);
+  assert(strcmp(text, "one\ntwo") == 0);
+  g_free(text);
+
+  /* Replay: the view at each stamp must agree with the stamps themselves. */
+  char *utf8 = lb_to_utf8(back);
+  const LyricViewParams params = lyric_view_default_params();
+  LyricView view;
+  for (size_t i = 0; i < back->len; i++) {
+    const LyrollTimeMs t = back->items[i].corrected_time_ms;
+    assert(lyric_view_build(back, utf8, t, &params, &view));
+    const size_t expected = lb_visible_count(back, t);
+    assert(view.revealed.end_byte ==
+           lyric_view_bytes_for_chars(utf8, expected));
+    assert(view.complete == (expected == back->len));
+    lyric_view_clear(&view);
+  }
+  /* Seeking backwards gives back a shorter prefix, like playing backwards.
+   * Several letters may share a stamp (typing can outrun the clock), so the
+   * only guarantee at the first stamp is that some, not all, are visible. */
+  const LyrollTimeMs first = back->items[0].corrected_time_ms;
+  assert(lyric_view_build(back, utf8, first, &params, &view));
+  assert(view.revealed.end_byte >= 1);
+  assert(!view.complete);
+  lyric_view_clear(&view);
+  /* At song time 0 nothing is visible unless a letter was stamped at 0 (the
+   * first keystroke can land before the clock has advanced at all). */
+  char *utf8_again = lb_to_utf8(back);
+  assert(lyric_view_build(back, utf8_again, 0, &params, &view));
+  assert(view.revealed.end_byte ==
+         lyric_view_bytes_for_chars(utf8_again, lb_visible_count(back, 0)));
+  lyric_view_clear(&view);
+  g_free(utf8_again);
+  g_free(utf8);
+
+  /* Seek + rate changes must keep the song clock usable. */
+  assert(audio_seek_ms(audio, 3000));
+  assert(audio_song_ms(audio) == 3000);
+  g_usleep(200 * 1000);
+  while (g_main_context_iteration(NULL, FALSE)) {
+  }
+  assert(audio_song_ms(audio) >= 2900 && audio_song_ms(audio) <= 3400);
+
+  assert(library_remove(lib, song_id, NULL));
+  char *path = library_song_path(lib, song_id, NULL);
+  assert(path == NULL);
+  g_free(path);
+
+  editor_free(ed);
+  audio_free(audio);
+  song_record_clear(&song);
+  song_record_clear(&reloaded);
+  library_free(lib);
+  db_close(db);
+  g_free(song_id);
+  g_free(db_path);
+  g_free(dir);
+}
+
+/* A song whose audio file has gone missing must not stay open: there would be
+ * no clock to stamp letters with. It reports failure and leaves no song id. */
+static void test_missing_asset_is_refused(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-missing-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav); /* the library keeps its own copy, as designed */
+
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  /* Remove the asset inside the library (not the file that was imported):
+   * the import made a copy, and that copy is what the app reads. */
+  char *asset = library_song_path(lib, song_id, NULL);
+  assert(asset != NULL);
+  assert(g_remove(asset) == 0);
+  g_free(asset);
+
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  assert(!editor_open_song(ed, &song));
+  assert(!editor_has_song(ed));
+  assert(editor_song_id(ed) == NULL);
+  /* Typing with no song must be ignored rather than stamped at time 0. */
+  editor_type_codepoint(ed, 'x');
+  assert(editor_buffer(ed)->len == 0);
+
+  editor_free(ed);
+  audio_free(audio);
+  song_record_clear(&song);
+  library_free(lib);
+  db_close(db);
+  g_free(song_id);
+  g_free(db_path);
+  g_free(dir);
+}
+
+int main(void) {
+  ensure_display();
+  test_headless_cycle();
+  test_missing_asset_is_refused();
+  printf("ok\n");
+  return 0;
+}

@@ -1,0 +1,85 @@
+#pragma once
+
+#include <gtk/gtk.h>
+
+#include "audio/audio.h"
+#include "core/lyric_buffer.h"
+#include "db/db.h"
+#include "library/library.h"
+#include "render/lyric_view.h"
+#include "timing/timing.h"
+
+/* The authoring pane for one song: transport controls, the live lyric
+ * renderer and the type-mode capture.
+ *
+ * Ownership: the Editor borrows the Audio, Library and Db. It owns the
+ * LyricBuffer it is editing and the timing parameters. The App decides when a
+ * song is opened and passes the record in; the Editor loads letters itself
+ * because it needs them in its own edit buffer.
+ *
+ * Capture: keystrokes are timestamped with audio_song_ms(), the song time that
+ * is always usable (docs/SPIKE-gstreamer-position.md). Typing while paused
+ * still records a time (the last good position); the pane shows that state so
+ * it is not silent. */
+
+typedef struct Editor Editor;
+
+/* Called when the letters changed in a way worth persisting. */
+typedef void (*EditorDirtyFn)(void *user_data);
+/* Called when the user asks for the display widget. */
+typedef void (*EditorWidgetFn)(void *user_data);
+
+Editor *editor_new(Audio *audio, Library *library, Db *db);
+void editor_free(Editor *editor);
+
+GtkWidget *editor_widget(Editor *editor);
+
+void editor_set_dirty_callback(Editor *editor, EditorDirtyFn fn,
+                               void *user_data);
+void editor_set_widget_callback(Editor *editor, EditorWidgetFn fn,
+                                void *user_data);
+
+/* Start editing a song. Loads its letters from the database. */
+bool editor_open_song(Editor *editor, const SongRecord *song);
+/* Stop editing (saves nothing; the App saves on its own schedule). */
+void editor_close_song(Editor *editor);
+bool editor_has_song(const Editor *editor);
+const char *editor_song_id(const Editor *editor);
+
+/* Persist the current letters. Returns false if there is no song or the write
+ * failed. */
+bool editor_save(Editor *editor);
+
+/* The buffer being edited, for saving and for the display widget. */
+const LyricBuffer *editor_buffer(const Editor *editor);
+
+/* Song time currently usable for a timestamp: audio_song_ms() when a song is
+ * loaded, 0 otherwise. */
+LyrollTimeMs editor_song_ms(const Editor *editor);
+
+/* Send a keystroke as if typed (used by tests and by the pane itself). */
+void editor_type_codepoint(Editor *editor, uint32_t codepoint);
+void editor_backspace(Editor *editor);
+void editor_clear_letters(Editor *editor);
+
+/* Transport, wired to the buttons but also callable from the app. */
+void editor_toggle_play(Editor *editor);
+void editor_seek_relative(Editor *editor, LyrollTimeMs delta_ms);
+void editor_set_rate(Editor *editor, double rate);
+void editor_step_rate(Editor *editor, int direction);
+double editor_rate(const Editor *editor);
+bool editor_is_playing(const Editor *editor);
+
+/* The transport row (kept public so the App can mirror state in a widget). */
+GtkWidget *editor_lyric_area(Editor *editor);
+
+/* Refresh the status labels from the current audio + buffer state. Called by
+ * the audio tick; exported so tests can drive it without a real song. */
+void editor_sync_status(Editor *editor);
+
+/* What the highlight covers. The editor switches to words by itself once the
+ * rate reaches 1x (a letter highlight flashes past too quickly to read at full
+ * speed) and back to letters while slowed; the user can override that with the
+ * "Letters"/"Words" button, which then sticks until they press it again. */
+LyrollGranularity editor_granularity(const Editor *editor);
+void editor_set_granularity(Editor *editor, LyrollGranularity granularity);
