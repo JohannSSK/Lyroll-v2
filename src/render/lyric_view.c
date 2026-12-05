@@ -16,6 +16,7 @@ LyricViewParams lyric_view_default_params(void) {
   LyricViewParams p = {
       .max_lines = 4,
       .granularity = LYROLL_GRANULARITY_LETTER,
+      .reveal_only = false,
   };
   return p;
 }
@@ -130,10 +131,8 @@ static LyricSpan highlight_span(const LyricBuffer *lb, const char *utf8,
     return span;
   }
   const uint32_t current = lb->items[index].codepoint;
-  if (current == '\n' ||
-      (granularity == LYROLL_GRANULARITY_WORD &&
-       is_word_separator(current))) {
-    return span; /* separators are revealed, but are not a word highlight */
+  if (is_word_separator(current)) {
+    return span; /* separators are revealed as spacing, not as a highlight */
   }
 
   size_t first = index;
@@ -176,6 +175,7 @@ bool lyric_view_build(const LyricBuffer *lb, const char *utf8,
   }
   *view = (LyricView){0};
   view->highlight_index = (size_t)-1;
+  view->reveal_only = params->reveal_only;
 
   const size_t revealed = lb_visible_count(lb, t_ms);
   view->complete = (revealed == lb->len);
@@ -201,7 +201,7 @@ bool lyric_view_build(const LyricBuffer *lb, const char *utf8,
   if (current + 1 > max_lines) {
     first = current + 1 - max_lines;
   }
-  size_t shown = total - first;
+  size_t shown = params->reveal_only ? current + 1 - first : total - first;
   if (shown > max_lines) {
     shown = max_lines;
   }
@@ -253,7 +253,9 @@ LyricLineParts lyric_view_line_parts(const LyricView *view, LyricSpan line) {
     parts.before = (LyricSpan){line.start_byte, revealed_end};
     parts.highlight = (LyricSpan){revealed_end, revealed_end};
     parts.after = (LyricSpan){revealed_end, revealed_end};
-    parts.pending = (LyricSpan){revealed_end, line.end_byte};
+    const size_t pending_start =
+        view->reveal_only ? line.end_byte : revealed_end;
+    parts.pending = (LyricSpan){pending_start, line.end_byte};
     return parts;
   }
 
@@ -262,7 +264,8 @@ LyricLineParts lyric_view_line_parts(const LyricView *view, LyricSpan line) {
   parts.before = (LyricSpan){line.start_byte, highlight_start};
   parts.highlight = (LyricSpan){highlight_start, highlight_end};
   parts.after = (LyricSpan){highlight_end, after_end};
-  parts.pending = (LyricSpan){after_end, line.end_byte};
+  const size_t pending_start = view->reveal_only ? line.end_byte : after_end;
+  parts.pending = (LyricSpan){pending_start, line.end_byte};
   parts.has_highlight = true;
   return parts;
 }

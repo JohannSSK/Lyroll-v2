@@ -21,6 +21,8 @@ static const unsigned RATE_COUNT = G_N_ELEMENTS(RATES);
 
 /* Coalesce scrubber motion into one flushing seek after the user pauses. */
 #define SCALE_SEEK_DELAY_MS 100
+#define VIEW_FONT_SIZE 48.0
+#define VIEW_MAX_LINES 6
 
 struct Editor {
   Audio *audio;     /* borrowed */
@@ -28,6 +30,11 @@ struct Editor {
   Db *db;           /* borrowed */
 
   GtkWidget *root;
+  GtkWidget *header;
+  GtkWidget *transport;
+  GtkWidget *scale_box;
+  GtkWidget *stage;
+  GtkWidget *footer;
   GtkWidget *lyric_area; /* LyricRender's GtkWidget */
   LyricRender *render;
 
@@ -39,6 +46,7 @@ struct Editor {
   GtkWidget *rate_label;
   GtkWidget *save_label;
   GtkWidget *granularity_button;
+  GtkWidget *view_button;
   GtkWidget *empty_state;
 
   LyricBuffer buffer;
@@ -57,6 +65,7 @@ struct Editor {
   bool syncing_scale;
   bool granularity_pinned; /* the user chose it; do not follow the rate */
   LyrollGranularity granularity;
+  bool view_mode;
   bool dirty;
   bool ticking; /* the audio tick is installed on our behalf */
   unsigned tick_count;
@@ -65,6 +74,8 @@ struct Editor {
   EditorDirtyFn dirty_fn;
   void *dirty_data;
 };
+
+static void editor_update_render_params(Editor *self);
 
 /* ---- helpers --------------------------------------------------------- */
 
@@ -303,14 +314,12 @@ void editor_apply_settings(Editor *self, const LyrollSettings *settings) {
 
   if (self->font_size != s.editor_font_size) {
     self->font_size = s.editor_font_size;
-    lyric_render_set_font_size(self->render, self->font_size);
+    lyric_render_set_font_size(
+        self->render, self->view_mode ? VIEW_FONT_SIZE : self->font_size);
   }
   if (self->max_lines != s.lyric_max_lines) {
     self->max_lines = s.lyric_max_lines;
-    LyricViewParams params = lyric_view_default_params();
-    params.max_lines = self->max_lines;
-    params.granularity = self->granularity;
-    lyric_render_set_params(self->render, &params);
+    editor_update_render_params(self);
   }
 
   /* The rate takes effect on the next song; changing it mid-take would jar
@@ -328,16 +337,53 @@ LyrollGranularity editor_granularity(const Editor *self) {
   return self->granularity;
 }
 
+static void editor_update_render_params(Editor *self) {
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = self->view_mode ? VIEW_MAX_LINES : self->max_lines;
+  params.granularity = self->granularity;
+  params.reveal_only = self->view_mode &&
+                       self->granularity == LYROLL_GRANULARITY_LETTER;
+  lyric_render_set_params(self->render, &params);
+}
+
 void editor_set_granularity(Editor *self, LyrollGranularity granularity) {
   g_return_if_fail(self != NULL);
   self->granularity = granularity;
-  lyric_render_set_granularity(self->render, granularity);
+  editor_update_render_params(self);
   if (self->granularity_button != NULL) {
     gtk_button_set_label(GTK_BUTTON(self->granularity_button),
                          granularity == LYROLL_GRANULARITY_WORD ? "Words"
                                                                 : "Letters");
   }
   gtk_widget_queue_draw(self->lyric_area);
+}
+
+void editor_set_view_mode(Editor *self, bool view_mode) {
+  g_return_if_fail(self != NULL);
+  if (self->view_mode == view_mode) {
+    return;
+  }
+  self->view_mode = view_mode;
+  gtk_widget_set_visible(self->header, !view_mode);
+  gtk_widget_set_visible(self->transport, !view_mode);
+  gtk_widget_set_visible(self->scale_box, !view_mode);
+  gtk_widget_set_visible(self->footer, !view_mode);
+  gtk_widget_set_margin_start(self->stage, view_mode ? 0 : 12);
+  gtk_widget_set_margin_end(self->stage, view_mode ? 0 : 12);
+  lyric_render_set_font_size(
+      self->render, view_mode ? VIEW_FONT_SIZE : self->font_size);
+  lyric_render_set_empty_text(
+      self->render,
+      view_mode ? "No timed lyrics yet."
+                : "No letters yet. Press Play, then type.");
+  editor_update_render_params(self);
+  gtk_widget_grab_focus(self->lyric_area);
+  gtk_widget_queue_draw(self->lyric_area);
+}
+
+bool editor_is_view_mode(const Editor *self) {
+  g_return_val_if_fail(self != NULL, false);
+  return self->view_mode;
 }
 
 void editor_toggle_granularity(Editor *self) {
@@ -489,14 +535,15 @@ static void on_scale_value_changed(GtkRange *range, gpointer user_data) {
 
 /* Typing surface: every key press that produces text becomes a letter.
  * Enter inserts a newline; Backspace deletes; Space types a space (Play/Pause
- * is the button and the <Ctrl>space accelerator). */
+ * is the button and the <Ctrl>space accelerator). Fullscreen view mode is
+ * read-only; its shortcuts propagate to the window actions. */
 static gboolean on_key_pressed(GtkEventControllerKey *controller,
                                guint keyval, guint keycode,
                                GdkModifierType state, gpointer user_data) {
   (void)controller;
   (void)keycode;
   Editor *self = user_data;
-  if (!editor_has_song(self)) {
+  if (!editor_has_song(self) || self->view_mode) {
     return GDK_EVENT_PROPAGATE;
   }
   if ((state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK)) != 0) {
@@ -581,8 +628,8 @@ static GtkWidget *make_transport(Editor *self) {
   self->granularity_button = gtk_button_new_with_label("Letters");
   gtk_widget_set_tooltip_text(
       self->granularity_button,
-      "Highlight a letter (typing) or a whole word (replay). Follows the "
-      "playback rate until you press it (Ctrl+G).");
+      "Letter mode reveals characters in fullscreen; word mode highlights "
+      "a whole word. Follows playback rate until pinned (Ctrl+G).");
   g_signal_connect(self->granularity_button, "clicked",
                    G_CALLBACK(on_granularity_clicked), self);
   gtk_box_append(GTK_BOX(bar), self->granularity_button);
@@ -622,34 +669,35 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
   self->root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
   /* Header: title, save state, display button. */
-  GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  gtk_widget_set_margin_top(header, 10);
-  gtk_widget_set_margin_bottom(header, 4);
-  gtk_widget_set_margin_start(header, 12);
-  gtk_widget_set_margin_end(header, 12);
+  self->header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_margin_top(self->header, 10);
+  gtk_widget_set_margin_bottom(self->header, 4);
+  gtk_widget_set_margin_start(self->header, 12);
+  gtk_widget_set_margin_end(self->header, 12);
   self->title_label = gtk_label_new("No song open");
   gtk_widget_add_css_class(self->title_label, "title-3");
   gtk_label_set_ellipsize(GTK_LABEL(self->title_label), PANGO_ELLIPSIZE_END);
-  gtk_box_append(GTK_BOX(header), self->title_label);
+  gtk_box_append(GTK_BOX(self->header), self->title_label);
 
   GtkWidget *header_spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_set_hexpand(header_spacer, TRUE);
-  gtk_box_append(GTK_BOX(header), header_spacer);
+  gtk_box_append(GTK_BOX(self->header), header_spacer);
 
   self->save_label = gtk_label_new("");
   gtk_widget_add_css_class(self->save_label, "dim-label");
   gtk_widget_add_css_class(self->save_label, "caption");
-  gtk_box_append(GTK_BOX(header), self->save_label);
+  gtk_box_append(GTK_BOX(self->header), self->save_label);
 
-  gtk_box_append(GTK_BOX(self->root), header);
+  gtk_box_append(GTK_BOX(self->root), self->header);
 
   /* Transport. */
-  gtk_box_append(GTK_BOX(self->root), make_transport(self));
+  self->transport = make_transport(self);
+  gtk_box_append(GTK_BOX(self->root), self->transport);
 
   /* Scrubber. */
-  GtkWidget *scale_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_set_margin_start(scale_box, 12);
-  gtk_widget_set_margin_end(scale_box, 12);
+  self->scale_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_margin_start(self->scale_box, 12);
+  gtk_widget_set_margin_end(self->scale_box, 12);
   self->position_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL,
                                                   0.0, 1.0, 0.001);
   gtk_scale_set_draw_value(GTK_SCALE(self->position_scale), FALSE);
@@ -660,42 +708,50 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
       "Seek through the song. Use Ctrl+Left/Right for 5-second jumps.");
   g_signal_connect(self->position_scale, "value-changed",
                    G_CALLBACK(on_scale_value_changed), self);
-  gtk_box_append(GTK_BOX(scale_box), self->position_scale);
-  gtk_box_append(GTK_BOX(self->root), scale_box);
+  gtk_box_append(GTK_BOX(self->scale_box), self->position_scale);
+  gtk_box_append(GTK_BOX(self->root), self->scale_box);
 
   /* The lyric stage, with an empty-state hint from the renderer. */
-  GtkWidget *stage = gtk_frame_new(NULL);
-  gtk_widget_set_margin_start(stage, 12);
-  gtk_widget_set_margin_end(stage, 12);
-  gtk_widget_set_vexpand(stage, TRUE);
-  gtk_frame_set_child(GTK_FRAME(stage), self->lyric_area);
-  gtk_box_append(GTK_BOX(self->root), stage);
+  self->stage = gtk_frame_new(NULL);
+  gtk_widget_set_margin_start(self->stage, 12);
+  gtk_widget_set_margin_end(self->stage, 12);
+  gtk_widget_set_vexpand(self->stage, TRUE);
+  gtk_frame_set_child(GTK_FRAME(self->stage), self->lyric_area);
+  gtk_box_append(GTK_BOX(self->root), self->stage);
 
-  /* Footer: capture hint, clear, save. */
-  GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  gtk_widget_set_margin_top(footer, 6);
-  gtk_widget_set_margin_bottom(footer, 10);
-  gtk_widget_set_margin_start(footer, 12);
-  gtk_widget_set_margin_end(footer, 12);
+  /* Footer: capture hint, view mode, clear, save. */
+  self->footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_margin_top(self->footer, 6);
+  gtk_widget_set_margin_bottom(self->footer, 10);
+  gtk_widget_set_margin_start(self->footer, 12);
+  gtk_widget_set_margin_end(self->footer, 12);
   self->status_label = gtk_label_new("Open a song to start.");
   gtk_widget_add_css_class(self->status_label, "dim-label");
   gtk_label_set_xalign(GTK_LABEL(self->status_label), 0.0f);
   gtk_widget_set_hexpand(self->status_label, TRUE);
   gtk_label_set_ellipsize(GTK_LABEL(self->status_label), PANGO_ELLIPSIZE_END);
-  gtk_box_append(GTK_BOX(footer), self->status_label);
+  gtk_box_append(GTK_BOX(self->footer), self->status_label);
+
+  self->view_button = gtk_button_new_with_label("Fullscreen");
+  gtk_widget_set_tooltip_text(
+      self->view_button, "Fullscreen lyric view (F11; Escape to exit)");
+  gtk_actionable_set_action_name(GTK_ACTIONABLE(self->view_button),
+                                 "win.toggle-view-mode");
+  gtk_widget_set_sensitive(self->view_button, FALSE);
+  gtk_box_append(GTK_BOX(self->footer), self->view_button);
 
   GtkWidget *clear = gtk_button_new_with_label("Clear letters");
   gtk_widget_set_tooltip_text(
       clear, "Delete every letter of this song (Ctrl+Shift+Backspace)");
   g_signal_connect(clear, "clicked", G_CALLBACK(on_clear_clicked), self);
-  gtk_box_append(GTK_BOX(footer), clear);
+  gtk_box_append(GTK_BOX(self->footer), clear);
 
   GtkWidget *save = gtk_button_new_with_label("Save");
   gtk_widget_add_css_class(save, "suggested-action");
   gtk_widget_set_tooltip_text(save, "Save now (Ctrl+S)");
   g_signal_connect(save, "clicked", G_CALLBACK(on_save_clicked), self);
-  gtk_box_append(GTK_BOX(footer), save);
-  gtk_box_append(GTK_BOX(self->root), footer);
+  gtk_box_append(GTK_BOX(self->footer), save);
+  gtk_box_append(GTK_BOX(self->root), self->footer);
 
   /* Keep initial focus in the editor, then capture keys at its root rather
    * than only on the drawing area. Clicking Play or another editor control
@@ -772,6 +828,9 @@ static void fail_open(Editor *self, const char *message) {
   if (self->position_scale != NULL) {
     gtk_widget_set_sensitive(self->position_scale, FALSE);
   }
+  if (self->view_button != NULL) {
+    gtk_widget_set_sensitive(self->view_button, FALSE);
+  }
 }
 
 bool editor_open_song(Editor *self, const SongRecord *song) {
@@ -817,6 +876,7 @@ bool editor_open_song(Editor *self, const SongRecord *song) {
     }
   }
 
+  gtk_widget_set_sensitive(self->view_button, TRUE);
   if (!self->ticking) {
     audio_set_tick(self->audio, TICK_MS, on_tick, self);
     self->ticking = true;
@@ -863,6 +923,9 @@ void editor_close_song(Editor *self) {
   if (self->position_scale != NULL) {
     gtk_widget_set_sensitive(self->position_scale, FALSE);
     gtk_range_set_value(GTK_RANGE(self->position_scale), 0.0);
+  }
+  if (self->view_button != NULL) {
+    gtk_widget_set_sensitive(self->view_button, FALSE);
   }
   if (self->play_button != NULL) {
     gtk_button_set_label(GTK_BUTTON(self->play_button), "Play");
