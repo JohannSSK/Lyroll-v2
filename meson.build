@@ -73,6 +73,14 @@ audio_lib = static_library(
   dependencies: [glib, gst],
 )
 
+# User preferences: GLib only (GKeyFile), no UI, no database.
+settings_lib = static_library(
+  'lyroll_settings',
+  'src/settings/settings.c',
+  include_directories: inc,
+  dependencies: [glib],
+)
+
 # GTK layers.
 ui_lib = static_library(
   'lyroll_ui',
@@ -80,11 +88,13 @@ ui_lib = static_library(
     'src/ui/app.c',
     'src/ui/editor.c',
     'src/ui/lyric_render.c',
+    'src/ui/settings_window.c',
     'src/ui/song_list.c',
   ],
   include_directories: inc,
   dependencies: [gtk, glib, libm],
-  link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib],
+  link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib,
+              settings_lib],
 )
 
 executable(
@@ -92,7 +102,8 @@ executable(
   'src/main.c',
   include_directories: inc,
   dependencies: [gtk, glib],
-  link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib, ui_lib],
+  link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib,
+              settings_lib, ui_lib],
 )
 
 # Developer tools (not installed, not tests).
@@ -138,6 +149,15 @@ if get_option('tests')
   )
   test('correction', test_correction)
 
+  test_settings = executable(
+    'test_settings',
+    'tests/test_settings.c',
+    include_directories: inc,
+    dependencies: [glib],
+    link_with: settings_lib,
+  )
+  test('settings', test_settings)
+
   test_db = executable(
     'test_db',
     'tests/test_db.c',
@@ -164,7 +184,7 @@ if get_option('tests')
     include_directories: inc,
     dependencies: [gtk, glib, gio, gst, gst_pbutils, sqlite, libm],
     link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib,
-                ui_lib],
+                settings_lib, ui_lib],
   )
   # The editor test builds GTK widgets but never shows a window; it accepts any
   # GDK backend, including headless Broadway. Exit code 77 means "no display",

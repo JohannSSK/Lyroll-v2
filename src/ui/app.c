@@ -3,8 +3,10 @@
 #include "audio/audio.h"
 #include "db/db.h"
 #include "library/library.h"
+#include "settings/settings.h"
 #include "timing/timing.h"
 #include "ui/editor.h"
+#include "ui/settings_window.h"
 #include "ui/song_list.h"
 
 #include <string.h>
@@ -19,6 +21,11 @@ struct App {
   Db *db;
   Library *library;
   Audio *audio;
+
+  AppSettings settings;
+  char *settings_path;
+  char *settings_error; /* set when the file existed but could not be read */
+  SettingsWindow *settings_window;
 
   char *open_song_id;
   char *db_error;
@@ -146,6 +153,25 @@ static void on_import_requested(void *user_data) {
   g_object_unref(dialog);
 }
 
+static void remove_song(App *self, const char *song_id) {
+  GError *remove_error = NULL;
+  if (!library_remove(self->library, song_id, &remove_error)) {
+    GtkAlertDialog *alert =
+        gtk_alert_dialog_new("Remove failed: %s",
+                             remove_error != NULL ? remove_error->message
+                                                  : "unknown error");
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+    g_clear_error(&remove_error);
+    return;
+  }
+  if (self->open_song_id != NULL && strcmp(self->open_song_id, song_id) == 0) {
+    editor_close_song(self->editor);
+    g_clear_pointer(&self->open_song_id, g_free);
+  }
+  app_refresh_library(self);
+}
+
 static void on_remove_confirmed(GObject *source, GAsyncResult *result,
                                 gpointer user_data) {
   App *self = user_data;
@@ -154,23 +180,7 @@ static void on_remove_confirmed(GObject *source, GAsyncResult *result,
                                                     result, &error);
   const char *song_id = g_object_get_data(source, "song-id");
   if (choice == 1 && song_id != NULL) {
-    GError *remove_error = NULL;
-    if (!library_remove(self->library, song_id, &remove_error)) {
-      GtkAlertDialog *alert =
-          gtk_alert_dialog_new("Remove failed: %s",
-                               remove_error != NULL ? remove_error->message
-                                                    : "unknown error");
-      gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
-      g_object_unref(alert);
-      g_clear_error(&remove_error);
-      return;
-    }
-    if (self->open_song_id != NULL &&
-        strcmp(self->open_song_id, song_id) == 0) {
-      editor_close_song(self->editor);
-      g_clear_pointer(&self->open_song_id, g_free);
-    }
-    app_refresh_library(self);
+    remove_song(self, song_id);
   }
   g_clear_error(&error);
 }
@@ -179,6 +189,11 @@ static void on_remove_requested(void *user_data, const char *song_id) {
   App *self = user_data;
   SongRecord song = {0};
   if (db_get_song(self->db, song_id, &song) != DB_OK) {
+    song_record_clear(&song);
+    return;
+  }
+  if (!self->settings.confirm_remove) {
+    remove_song(self, song_id);
     song_record_clear(&song);
     return;
   }
@@ -211,6 +226,24 @@ static void on_editor_dirty(void *user_data) {
 
 /* ---- window ---------------------------------------------------------- */
 
+/* Called by the Settings window on every change. Applies the new values to
+ * the editor and saves them, so nothing waits for a "Save" press. */
+static void on_settings_changed(const AppSettings *settings, void *user_data) {
+  App *self = user_data;
+  self->settings = *settings;
+  editor_apply_settings(self->editor, &self->settings);
+
+  GError *error = NULL;
+  if (!settings_save(&self->settings, self->settings_path, &error)) {
+    GtkAlertDialog *alert = gtk_alert_dialog_new(
+        "Could not save settings: %s",
+        error != NULL ? error->message : "unknown error");
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+    g_clear_error(&error);
+  }
+}
+
 static gboolean on_close_requested(GtkWindow *window, gpointer user_data) {
   (void)window;
   App *self = user_data;
@@ -222,6 +255,7 @@ static gboolean on_close_requested(GtkWindow *window, gpointer user_data) {
 
 static void add_actions(App *self) {
   static const gchar *const app_shortcuts[][2] = {
+      {"settings", "<primary>comma"},
       {"save", "<primary>s"},
       {"toggle-play", "<primary>space"},
       {"rate-slower", "<primary>Down"},
@@ -237,6 +271,22 @@ static void add_actions(App *self) {
                                           g_strdup_printf("win.%s", name),
                                           accels);
   }
+}
+
+static void open_settings(App *self) {
+  settings_window_show(self->settings_window);
+}
+
+static void on_settings_action(GSimpleAction *action, GVariant *param,
+                               gpointer user_data) {
+  (void)action;
+  (void)param;
+  open_settings(user_data);
+}
+
+static void on_settings_clicked(GtkButton *button, gpointer user_data) {
+  (void)button;
+  open_settings(user_data);
 }
 
 static void on_save_action(GSimpleAction *action, GVariant *param,
@@ -273,14 +323,14 @@ static void on_back_action(GSimpleAction *action, GVariant *param,
                            gpointer user_data) {
   (void)action;
   (void)param;
-  editor_seek_relative(((App *)user_data)->editor, -5000);
+  editor_skip(((App *)user_data)->editor, -1);
 }
 
 static void on_forward_action(GSimpleAction *action, GVariant *param,
                               gpointer user_data) {
   (void)action;
   (void)param;
-  editor_seek_relative(((App *)user_data)->editor, 5000);
+  editor_skip(((App *)user_data)->editor, 1);
 }
 
 static void install_window_actions(App *self) {
@@ -293,6 +343,7 @@ static void install_window_actions(App *self) {
       {.name = "rate-faster", .activate = on_faster_action},
       {.name = "back", .activate = on_back_action},
       {.name = "forward", .activate = on_forward_action},
+      {.name = "settings", .activate = on_settings_action},
   };
   /* Actions belong to the window so they only fire while it has focus. */
   GSimpleActionGroup *group = g_simple_action_group_new();
@@ -324,8 +375,19 @@ App *app_new(GtkApplication *gtk_app) {
   song_list_set_callbacks(self->song_list, on_song_selected,
                           on_import_requested, on_remove_requested, self);
 
+  self->settings_path = settings_default_path();
+  GError *settings_load_error = NULL;
+  if (!settings_load(self->settings_path, &self->settings,
+                     &settings_load_error)) {
+    self->settings_error = g_strdup_printf(
+        "Settings could not be read, so the defaults are in use: %s",
+        settings_load_error->message);
+    g_clear_error(&settings_load_error);
+  }
+
   self->editor = editor_new(self->audio, self->library, self->db);
   editor_set_dirty_callback(self->editor, on_editor_dirty, self);
+  editor_apply_settings(self->editor, &self->settings);
 
   self->split = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
   gtk_paned_set_start_child(GTK_PANED(self->split),
@@ -342,6 +404,19 @@ App *app_new(GtkApplication *gtk_app) {
   g_signal_connect(self->window, "close-request",
                    G_CALLBACK(on_close_requested), self);
 
+  /* Header bar with the Settings menu button. */
+  GtkWidget *header = gtk_header_bar_new();
+  GtkWidget *settings_button =
+      gtk_button_new_from_icon_name("emblem-system-symbolic");
+  gtk_widget_set_tooltip_text(settings_button, "Settings (Ctrl+,)");
+  g_signal_connect(settings_button, "clicked", G_CALLBACK(on_settings_clicked),
+                   self);
+  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), settings_button);
+  gtk_window_set_titlebar(GTK_WINDOW(self->window), header);
+
+  self->settings_window = settings_window_new(
+      GTK_WINDOW(self->window), &self->settings, on_settings_changed, self);
+
   install_window_actions(self);
   add_actions(self);
 
@@ -356,6 +431,12 @@ App *app_new(GtkApplication *gtk_app) {
   }
 
   gtk_window_present(GTK_WINDOW(self->window));
+  if (self->settings_error != NULL) {
+    GtkAlertDialog *alert =
+        gtk_alert_dialog_new("%s", self->settings_error);
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+  }
   return self;
 }
 
@@ -367,6 +448,7 @@ void app_free(App *self) {
     (void)editor_save(self->editor);
   }
   editor_free(self->editor);
+  settings_window_free(self->settings_window);
   song_list_free(self->song_list);
   if (self->audio != NULL) {
     audio_free(self->audio);
@@ -379,6 +461,8 @@ void app_free(App *self) {
   }
   g_free(self->open_song_id);
   g_free(self->db_error);
+  g_free(self->settings_path);
+  g_free(self->settings_error);
   g_free(self);
 }
 

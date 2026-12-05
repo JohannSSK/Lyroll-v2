@@ -3,12 +3,15 @@
 #include <math.h>
 #include <string.h>
 
+#include "settings/settings.h"
 #include "ui/lyric_render.h"
-/* Playback rates offered by the UI. Down to 0.25x so there is room to type
- * along, up to 2x so a long song can be skimmed while checking that letters
- * land where they should. GStreamer's scaletempo handles both directions. */
-static const double RATES[] = {0.25, 0.33, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
-static const unsigned RATE_COUNT = G_N_ELEMENTS(RATES);
+
+/* Playback rates offered by the UI (settings_rate_steps). Down to 0.25x so
+ * there is room to type along, up to 2x so a long song can be skimmed while
+ * checking that letters land where they should. GStreamer's scaletempo handles
+ * both directions. */
+static const double *const RATES = settings_rate_steps;
+static const unsigned RATE_COUNT = SETTINGS_RATE_COUNT;
 
 /* Writers of a "slower" report assume below-natural speed. The automatic
  * letters/words switch keys off this, not off an exact 1.0 comparison. */
@@ -32,6 +35,8 @@ struct Editor {
   GtkWidget *time_label;
   GtkWidget *position_scale;
   GtkWidget *play_button;
+  GtkWidget *back_button;
+  GtkWidget *forward_button;
   GtkWidget *rate_label;
   GtkWidget *save_label;
   GtkWidget *granularity_button;
@@ -47,6 +52,7 @@ struct Editor {
    * handler must not treat that as a user seek: doing so issues a flushing
    * seek ~30 times a second, which cuts the audio up. */
   bool syncing_scale;
+  AppSettings settings; /* the last applied preferences */
   bool granularity_pinned; /* the user chose it; do not follow the rate */
   LyrollGranularity granularity;
   bool dirty;
@@ -201,6 +207,60 @@ void editor_seek_relative(Editor *self, LyrollTimeMs delta_ms) {
   const LyrollTimeMs target = audio_song_ms(self->audio) + delta_ms;
   const LyrollTimeMs clamped = target < 0 ? 0 : target;
   (void)audio_seek_ms(self->audio, clamped);
+  editor_sync_status(self);
+}
+
+void editor_skip(Editor *self, int direction) {
+  g_return_if_fail(self != NULL);
+  const LyrollTimeMs step =
+      (LyrollTimeMs)self->settings.skip_seconds * 1000;
+  editor_seek_relative(self, direction < 0 ? -step : step);
+}
+
+void editor_apply_settings(Editor *self, const AppSettings *settings) {
+  g_return_if_fail(self != NULL && settings != NULL);
+  AppSettings next = *settings;
+  settings_clamp(&next);
+  const int old_offset = self->settings.timing_offset_ms;
+  self->settings = next;
+  self->timing.offset_ms = next.timing_offset_ms;
+  lyric_render_set_font_size(self->render, next.lyric_font_size);
+
+  /* The skip buttons name their distance, so they follow the setting. */
+  char *back = g_strdup_printf("« %ds", next.skip_seconds);
+  char *forward = g_strdup_printf("%ds »", next.skip_seconds);
+  gtk_button_set_label(GTK_BUTTON(self->back_button), back);
+  gtk_button_set_label(GTK_BUTTON(self->forward_button), forward);
+  g_free(back);
+  g_free(forward);
+  char *back_tip = g_strdup_printf("Back %d seconds (Ctrl+Left)",
+                                   next.skip_seconds);
+  char *forward_tip = g_strdup_printf("Forward %d seconds (Ctrl+Right)",
+                                      next.skip_seconds);
+  gtk_widget_set_tooltip_text(self->back_button, back_tip);
+  gtk_widget_set_tooltip_text(self->forward_button, forward_tip);
+  g_free(back_tip);
+  g_free(forward_tip);
+
+  /* A new offset re-times the letters already typed. Raw times are kept, so
+   * this is exact and repeatable (see timing.h). */
+  if (editor_has_song(self) && old_offset != next.timing_offset_ms) {
+    timing_apply(&self->buffer, &self->timing);
+    push_render_buffer(self);
+    mark_dirty(self);
+  }
+
+  if (next.highlight == SETTINGS_HIGHLIGHT_AUTO) {
+    self->granularity_pinned = false;
+    editor_set_granularity(self, audio_get_rate(self->audio) >= 0.99
+                                     ? LYROLL_GRANULARITY_WORD
+                                     : LYROLL_GRANULARITY_LETTER);
+  } else {
+    self->granularity_pinned = true;
+    editor_set_granularity(self, next.highlight == SETTINGS_HIGHLIGHT_WORDS
+                                     ? LYROLL_GRANULARITY_WORD
+                                     : LYROLL_GRANULARITY_LETTER);
+  }
   editor_sync_status(self);
 }
 
@@ -359,12 +419,12 @@ static void on_play_clicked(GtkButton *button, gpointer user_data) {
 
 static void on_back_clicked(GtkButton *button, gpointer user_data) {
   (void)button;
-  editor_seek_relative(user_data, -5000);
+  editor_skip(user_data, -1);
 }
 
 static void on_forward_clicked(GtkButton *button, gpointer user_data) {
   (void)button;
-  editor_seek_relative(user_data, 5000);
+  editor_skip(user_data, 1);
 }
 
 static void on_slower_clicked(GtkButton *button, gpointer user_data) {
@@ -486,6 +546,7 @@ static GtkWidget *make_transport(Editor *self) {
   gtk_widget_set_margin_end(bar, 12);
 
   GtkWidget *back = gtk_button_new_with_label("« 5s");
+  self->back_button = back;
   gtk_widget_set_tooltip_text(back, "Back 5 seconds (Ctrl+Left)");
   g_signal_connect(back, "clicked", G_CALLBACK(on_back_clicked), self);
   gtk_box_append(GTK_BOX(bar), back);
@@ -498,6 +559,7 @@ static GtkWidget *make_transport(Editor *self) {
   gtk_box_append(GTK_BOX(bar), self->play_button);
 
   GtkWidget *forward = gtk_button_new_with_label("5s »");
+  self->forward_button = forward;
   gtk_widget_set_tooltip_text(forward, "Forward 5 seconds (Ctrl+Right)");
   g_signal_connect(forward, "clicked", G_CALLBACK(on_forward_clicked), self);
   gtk_box_append(GTK_BOX(bar), forward);
@@ -549,6 +611,7 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
   self->library = library;
   self->db = db;
   self->timing = timing_default_params();
+  self->settings = settings_defaults();
   self->granularity = LYROLL_GRANULARITY_LETTER;
   lb_init(&self->buffer);
   self->render = lyric_render_new();
@@ -748,6 +811,12 @@ bool editor_open_song(Editor *self, const SongRecord *song) {
       self->duration_ms = measured;
     }
   }
+
+  /* Saved corrected times may predate the current offset setting. Re-time in
+   * memory; they are saved again on the next edit. */
+  timing_apply(&self->buffer, &self->timing);
+  push_render_buffer(self);
+  editor_set_rate(self, self->settings.default_rate);
 
   if (!self->ticking) {
     audio_set_tick(self->audio, TICK_MS, on_tick, self);

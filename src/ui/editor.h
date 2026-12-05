@@ -7,6 +7,7 @@
 #include "db/db.h"
 #include "library/library.h"
 #include "render/lyric_view.h"
+#include "settings/settings.h"
 #include "timing/timing.h"
 
 /* The authoring pane for one song: transport controls, the live lyric
@@ -61,6 +62,11 @@ void editor_clear_letters(Editor *editor);
 /* Transport, wired to the buttons but also callable from the app. */
 void editor_toggle_play(Editor *editor);
 void editor_seek_relative(Editor *editor, LyrollTimeMs delta_ms);
+/* Move by the configured skip length. direction < 0 is back, > 0 forward. */
+void editor_skip(Editor *editor, int direction);
+/* Apply user preferences. Safe with no song open. A changed timing offset
+ * re-times the open song's letters and marks it unsaved. */
+void editor_apply_settings(Editor *editor, const AppSettings *settings);
 void editor_set_rate(Editor *editor, double rate);
 void editor_step_rate(Editor *editor, int direction);
 double editor_rate(const Editor *editor);
