@@ -118,11 +118,20 @@ static GtkWidget *toggle(bool value) {
 }
 
 static GtkWidget *granularity_dropdown(LyrollGranularity current) {
-  /* Static: gtk_drop_down_new_from_strings copies the strings but keeps the
-   * array, so a stack array here would be read after this returns. */
-  static const char *const names[SETTINGS_GRANULARITY_COUNT] = {"Letters",
-                                                               "Words"};
-  GtkWidget *drop = gtk_drop_down_new_from_strings((const char **)names);
+  /* A string list of our own, rather than gtk_drop_down_new_from_strings():
+   * that call takes a NULL-terminated array, and a miscounted one makes GTK
+   * read past the end -- it crashed inside g_strdup on one machine and not
+   * on another, which is the worst kind of bug. A GtkStringList has a length
+   * and cannot be over-read. settings_granularity_name() stays the single
+   * place the words are spelled. */
+  GtkStringList *model = gtk_string_list_new(NULL);
+  gtk_string_list_append(model,
+                         settings_granularity_name(LYROLL_GRANULARITY_LETTER));
+  gtk_string_list_append(model,
+                         settings_granularity_name(LYROLL_GRANULARITY_WORD));
+
+  GtkWidget *drop = gtk_drop_down_new(G_LIST_MODEL(model), NULL);
+  g_object_unref(model); /* the drop-down holds its own reference */
   gtk_drop_down_set_selected(
       GTK_DROP_DOWN(drop),
       (guint)settings_granularity_to_choice(current));
@@ -483,6 +492,13 @@ void settings_dialog_set_values(SettingsDialog *self,
   gtk_switch_set_active(GTK_SWITCH(self->practice_loop_switch),
                         v.practice_loop);
   gtk_switch_set_active(GTK_SWITCH(self->follow_switch), v.follow_playhead);
+}
+
+size_t settings_dialog_granularity_count(const SettingsDialog *self) {
+  g_return_val_if_fail(self != NULL, 0);
+  GListModel *model = gtk_drop_down_get_model(GTK_DROP_DOWN(
+      self->granularity_drop));
+  return model != NULL ? g_list_model_get_n_items(model) : 0;
 }
 
 GtkWidget *settings_dialog_body(SettingsDialog *self) {
