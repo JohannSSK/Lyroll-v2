@@ -207,61 +207,37 @@ static void draw_line(cairo_t *cr, PangoLayout *layout, const char *text,
 
 /* The writing view: the typed text and nothing else. The caret, the ghost text
  * and the highlight all belong to the editor, where you need to see what is
- * left to type. Fullscreen is for watching the words be written, so it draws
- * exactly the characters that exist, and a half-typed line simply ends where
- * the finger stopped.
- *
- * The block is centred on its own current size, so as characters arrive the
- * text grows outward from the middle instead of jumping around. */
+ * left to type. Fullscreen is for watching the words be written, one line at
+ * a time: only the line being typed is drawn, centred on the screen. Earlier
+ * lines are not shown, and a half-typed line simply ends where the finger
+ * stopped. An empty line (just after Enter) draws nothing. */
 static void draw_writing(cairo_t *cr, PangoLayout *layout,
                          const LyricBuffer *lb, const char *utf8, size_t typed,
                          double line_h, int width, int height) {
   if (typed == 0) {
     return;
   }
-  /* Split the typed prefix into its lines. */
-  size_t line_count = 1;
-  for (size_t i = 0; i < typed; i++) {
-    if (lb->items[i].codepoint == '\n') {
-      line_count++;
-    }
-  }
-  size_t *starts = g_new0(size_t, line_count + 1);
-  size_t *ends = g_new0(size_t, line_count + 1);
-  size_t line = 0;
+  /* Find where the current line starts: just after the last Enter typed. */
+  size_t line_start = 0;
   size_t byte = 0;
-  starts[0] = 0;
   for (size_t i = 0; i < typed; i++) {
     const size_t next = lyric_view_bytes_for_chars(utf8 + byte, 1);
     if (lb->items[i].codepoint == '\n') {
-      ends[line] = byte;
-      line++;
-      starts[line] = byte + next;
+      line_start = byte + next;
     }
     byte += next;
   }
-  ends[line] = byte;
-
-  const double block_h = line_h * (double)(line + 1);
-  double y = ((double)height - block_h) * 0.5;
-  if (y < 0.0) {
-    /* More lines than fit: keep the newest ones, as the editor does. */
-    y = (double)height - block_h;
+  const size_t line_end = byte;
+  if (line_end <= line_start) {
+    return;
   }
-  for (size_t i = 0; i <= line; i++) {
-    if (ends[i] > starts[i]) {
-      const double line_w = layout_text(layout, utf8, starts[i], ends[i]);
-      const double avail = (double)width;
-      double x = 0.0;
-      if (line_w < avail) {
-        x = (avail - line_w) * 0.5;
-      }
-      show_text(cr, layout, utf8, starts[i], ends[i], PALETTE.revealed, x, y);
-    }
-    y += line_h;
+  const double line_w = layout_text(layout, utf8, line_start, line_end);
+  double x = 0.0;
+  if (line_w < (double)width) {
+    x = ((double)width - line_w) * 0.5;
   }
-  g_free(starts);
-  g_free(ends);
+  const double y = ((double)height - line_h) * 0.5;
+  show_text(cr, layout, utf8, line_start, line_end, PALETTE.revealed, x, y);
 }
 
 static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
