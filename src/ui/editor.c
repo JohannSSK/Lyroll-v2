@@ -4,10 +4,15 @@
 #include <string.h>
 
 #include "ui/lyric_render.h"
-/* Playback rates offered by the UI. Slow enough to type along, fast enough
- * to check the result. */
-static const double RATES[] = {0.25, 0.33, 0.5, 0.75, 1.0};
+/* Playback rates offered by the UI. Down to 0.25x so there is room to type
+ * along, up to 2x so a long song can be skimmed while checking that letters
+ * land where they should. GStreamer's scaletempo handles both directions. */
+static const double RATES[] = {0.25, 0.33, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 static const unsigned RATE_COUNT = G_N_ELEMENTS(RATES);
+
+/* Writers of a "slower" report assume below-natural speed. The automatic
+ * letters/words switch keys off this, not off an exact 1.0 comparison. */
+#define RATE_NATURAL 1.0
 
 /* How often the transport refreshes while playing. 30 Hz looks continuous
  * without waking the CPU pointlessly. */
@@ -201,10 +206,12 @@ void editor_set_rate(Editor *self, double rate) {
   self->tick_count = 0;
   (void)audio_set_rate(self->audio, snapped);
   if (!self->granularity_pinned) {
-    /* Full speed -> words; slowed down -> letters. */
+    /* Natural speed or faster -> words (a letter is gone too quickly to read);
+     * slowed down -> letters (that is what you are placing).
+     * RATE_NATURAL is exact here because the values come from RATES[]. */
     editor_set_granularity(
-        self, snapped >= 0.99 ? LYROLL_GRANULARITY_WORD
-                              : LYROLL_GRANULARITY_LETTER);
+        self, snapped >= RATE_NATURAL ? LYROLL_GRANULARITY_WORD
+                                      : LYROLL_GRANULARITY_LETTER);
   }
   editor_sync_status(self);
 }
