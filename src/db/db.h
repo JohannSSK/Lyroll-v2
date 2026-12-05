@@ -10,7 +10,7 @@
 /* SQLite persistence: songs + letters. GLib and SQLite, no UI.
  * Schema is documented in docs/FORMAT.md. */
 
-#define DB_SCHEMA_VERSION 3
+#define DB_SCHEMA_VERSION 4
 
 typedef struct Db Db;
 

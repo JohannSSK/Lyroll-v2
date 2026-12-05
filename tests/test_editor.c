@@ -415,7 +415,7 @@ static void test_settings_dialog_values(void) {
   in.editor_font_size = 30.0;
   in.default_rate = 0.5;
 
-  SettingsDialog *dlg = settings_dialog_new(NULL, &in);
+  SettingsDialog *dlg = settings_dialog_new(&in);
   assert(dlg != NULL);
 
   const LyrollSettings out = settings_dialog_values(dlg);
@@ -438,6 +438,36 @@ static void test_settings_dialog_values(void) {
   const LyrollSettings round_trip = settings_dialog_values(dlg);
   assert(settings_equal(&in, &round_trip));
 
+  settings_dialog_free(dlg);
+}
+
+/* Reset puts the controls back to the defaults but must not change what is
+ * stored until Apply; the page is the only thing that moves. */
+static void test_settings_dialog_reset(void) {
+  LyrollSettings in = settings_defaults();
+  in.editor_font_size = 40.0;
+  in.lyric_max_lines = 7;
+  in.view_font_size = 90.0;
+  in.seek_step_ms = 2000;
+
+  SettingsDialog *dlg = settings_dialog_new(&in);
+  assert(dlg != NULL);
+  const LyrollSettings before = settings_dialog_values(dlg);
+  assert(before.editor_font_size == 40.0);
+  assert(before.view_font_size == 90.0);
+  assert(before.seek_step_ms == 2000);
+
+  settings_dialog_reset_defaults(dlg);
+  const LyrollSettings after = settings_dialog_values(dlg);
+  const LyrollSettings def = settings_defaults();
+  assert(settings_equal(&after, &def));
+  /* The editor's own size is back to the default, not the caller's 40. */
+  assert(after.editor_font_size == SETTINGS_DEFAULT_EDITOR_FONT);
+  assert(after.lyric_max_lines == SETTINGS_DEFAULT_EDITOR_LINES);
+  assert(after.view_font_size == SETTINGS_DEFAULT_VIEW_FONT);
+
+  /* And the caller's struct is untouched: nothing was committed. */
+  assert(in.editor_font_size == 40.0);
   settings_dialog_free(dlg);
 }
 
@@ -499,6 +529,28 @@ static void test_editor_applies_settings(void) {
   s.lyric_max_lines = 6;
   editor_apply_settings(ed, &s);
   assert(editor_font_size(ed) == 33.0);
+
+  /* The fullscreen viewer has its own size and line count: changing one must
+   * not disturb the editor's, and the seek step feeds the transport. */
+  s.view_font_size = 72.0;
+  s.view_max_lines = 9;
+  s.seek_step_ms = 2000;
+  editor_apply_settings(ed, &s);
+  assert(editor_font_size(ed) == 33.0);
+  assert(editor_seek_step(ed) == 2000);
+
+  /* The viewer size only shows in fullscreen; the editor must not repaint
+   * itself with the viewer's size on the way there. */
+  editor_set_view_mode(ed, true);
+  assert(editor_is_view_mode(ed));
+  editor_set_view_mode(ed, false);
+  assert(editor_font_size(ed) == 33.0);
+
+  /* Settings survive a round trip through the buffer: the editor is the only
+   * reader, so a wrong field would silently change the text size. */
+  s.editor_font_size = 12.0;
+  editor_apply_settings(ed, &s);
+  assert(editor_font_size(ed) == 12.0);
 
   editor_free(ed);
   audio_free(audio);
@@ -814,6 +866,7 @@ int main(void) {
   test_missing_asset_is_refused();
   test_rate_range();
   test_settings_dialog_values();
+  test_settings_dialog_reset();
   test_editor_applies_settings();
   test_coroll_take();
   test_coroll_play_returns_focus();

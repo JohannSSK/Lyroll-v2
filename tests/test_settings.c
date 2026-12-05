@@ -150,7 +150,7 @@ static void test_db_clamps_on_write(Db *db) {
 
 static void test_schema_version_bumped(Db *db) {
   assert(db_user_version(db) == DB_SCHEMA_VERSION);
-  assert(DB_SCHEMA_VERSION == 3);
+  assert(DB_SCHEMA_VERSION == 4);
 }
 
 /* A v1 database is just songs + letters. Migrating it must keep both and add
@@ -181,7 +181,7 @@ static void test_migrate_from_v1(const char *dir) {
 
   Db *db = db_open(path);
   assert(db != NULL);
-  assert(db_user_version(db) == 3);
+  assert(db_user_version(db) == 4);
 
   /* The song and both letters survived. */
   SongRecord song = {0};
@@ -210,6 +210,96 @@ static void test_migrate_from_v1(const char *dir) {
   g_free(path);
 }
 
+
+/* A v2 database predates every settings column added after the first version.
+ * Migrating it must leave the existing row intact and give the new columns
+ * first-run values, so the app behaves the same as before the upgrade. */
+static void test_migrate_from_v2(const char *dir) {
+  char *path = g_build_filename(dir, "v2.db", NULL);
+  /* A previous run leaves the database and its WAL sidecars behind. */
+  remove(path);
+  char *wal = g_strconcat(path, "-wal", NULL);
+  char *shm = g_strconcat(path, "-shm", NULL);
+  remove(wal);
+  remove(shm);
+  g_free(wal);
+  g_free(shm);
+  sqlite3 *h = NULL;
+  assert(sqlite3_open(path, &h) == SQLITE_OK);
+  char *err = NULL;
+  const char *v2 =
+      "CREATE TABLE songs (id TEXT PRIMARY KEY, title TEXT NOT NULL,"
+      " asset_path TEXT NOT NULL, original_path TEXT,"
+      " duration_ms INTEGER NOT NULL DEFAULT 0,"
+      " created_at INTEGER NOT NULL);"
+      "CREATE TABLE letters (song_id TEXT NOT NULL"
+      " REFERENCES songs(id) ON DELETE CASCADE, idx INTEGER NOT NULL,"
+      " codepoint INTEGER NOT NULL, raw_time_ms INTEGER NOT NULL,"
+      " corrected_time_ms INTEGER NOT NULL, PRIMARY KEY (song_id, idx));"
+      "CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK (id = 1),"
+      " timing_offset_ms INTEGER NOT NULL, lyric_max_lines INTEGER NOT NULL,"
+      " editor_font_size REAL NOT NULL, default_rate REAL NOT NULL);"
+      "INSERT INTO settings VALUES (1, 250, 7, 30.0, 0.75);"
+      "PRAGMA user_version = 2;";
+  const int rc = sqlite3_exec(h, v2, NULL, NULL, &err);
+  if (rc != SQLITE_OK) {
+    fprintf(stderr, "v2 setup failed (rc=%d): %s\n", rc,
+            err != NULL ? err : "(no message)");
+    sqlite3_free(err);
+  }
+  assert(rc == SQLITE_OK);
+  assert(sqlite3_close(h) == SQLITE_OK);
+
+  Db *db = db_open(path);
+  assert(db != NULL);
+  assert(db_user_version(db) == 4);
+
+  LyrollSettings out;
+  assert(db_load_settings(db, &out));
+  /* What the user had before the upgrade is untouched. */
+  assert(out.timing_offset_ms == 250);
+  assert(out.lyric_max_lines == 7);
+  assert(out.editor_font_size == 30.0);
+  assert(out.default_rate == 0.75);
+  /* The new columns carry first-run values. */
+  assert(out.view_font_size == SETTINGS_DEFAULT_VIEW_FONT);
+  assert(out.view_max_lines == SETTINGS_DEFAULT_VIEW_LINES);
+  assert(out.sidebar_width == SETTINGS_DEFAULT_SIDEBAR);
+  assert(out.seek_step_ms == SETTINGS_DEFAULT_SEEK_MS);
+  assert(out.autosave_seconds == SETTINGS_DEFAULT_AUTOSAVE_S);
+  assert(out.granularity == LYROLL_GRANULARITY_LETTER);
+  assert(!out.practice_loop);
+  assert(out.follow_playhead);
+
+  db_close(db);
+  g_free(path);
+}
+
+/* Every new field survives a save/load round trip, including the toggles. */
+static void test_new_fields_round_trip(Db *db) {
+  LyrollSettings s = settings_defaults();
+  s.view_font_size = 64.0;
+  s.view_max_lines = 9;
+  s.sidebar_width = 420;
+  s.seek_step_ms = 1500;
+  s.autosave_seconds = 0; /* off */
+  s.granularity = LYROLL_GRANULARITY_WORD;
+  s.practice_loop = true;
+  s.follow_playhead = false;
+  assert(db_save_settings(db, &s));
+
+  LyrollSettings out;
+  assert(db_load_settings(db, &out));
+  assert(out.view_font_size == 64.0);
+  assert(out.view_max_lines == 9);
+  assert(out.sidebar_width == 420);
+  assert(out.seek_step_ms == 1500);
+  assert(out.autosave_seconds == 0);
+  assert(out.granularity == LYROLL_GRANULARITY_WORD);
+  assert(out.practice_loop);
+  assert(!out.follow_playhead);
+}
+
 int main(void) {
   test_defaults_are_valid();
   test_clamp_pulls_into_range();
@@ -229,9 +319,11 @@ int main(void) {
   test_db_load_without_row(db);
   test_db_round_trip(db);
   test_db_clamps_on_write(db);
+  test_new_fields_round_trip(db);
   test_schema_version_bumped(db);
   db_close(db);
 
+  test_migrate_from_v2(dir);
   test_migrate_from_v1(dir);
 
   g_free(path);

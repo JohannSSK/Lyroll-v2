@@ -70,6 +70,9 @@ typedef struct {
   LyrollGranularity granularity;
   /* Progressive mode hides pending text and lines after the current line. */
   bool reveal_only;
+  /* Scroll the view so the line being sung is the last one visible. Off keeps
+   * the first line anchored, which is easier to read along with by eye. */
+  bool follow_playhead;
 } LyricViewParams;
 
 LyricViewParams lyric_view_default_params(void);

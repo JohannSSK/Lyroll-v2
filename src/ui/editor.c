@@ -23,9 +23,6 @@ static const unsigned RATE_COUNT = G_N_ELEMENTS(RATES);
 
 /* Coalesce scrubber motion into one flushing seek after the user pauses. */
 #define SCALE_SEEK_DELAY_MS 100
-#define VIEW_FONT_SIZE 48.0
-/* Fullscreen shows only the line being sung: no lines above it. */
-#define VIEW_MAX_LINES 1
 
 struct Editor {
   Audio *audio;     /* borrowed */
@@ -56,6 +53,22 @@ struct Editor {
   TimingParams timing;
   double font_size;  /* as chosen in Settings */
   size_t max_lines;  /* as chosen in Settings */
+  /* Fullscreen viewer appearance, also from Settings. */
+  double view_font_size;
+  size_t view_max_lines;
+
+  GtkWidget *back_button;
+  GtkWidget *forward_button;
+
+  /* Where the practice loop starts and when it wraps, or anchor -1 when off. */
+  LyrollTimeMs loop_anchor_ms;
+  LyrollTimeMs loop_end_ms;
+
+  /* Behaviour knobs from Settings. */
+  LyrollTimeMs seek_step_ms;
+  int autosave_seconds; /* 0 = off */
+  bool follow_playhead;
+  bool practice_loop;
   double default_rate; /* rate every song starts at */
   char *song_id;
   char *song_title;
@@ -85,6 +98,7 @@ struct Editor {
 };
 
 static void editor_update_render_params(Editor *self);
+static void refresh_seek_labels(Editor *self);
 
 /* ---- helpers --------------------------------------------------------- */
 
@@ -229,7 +243,16 @@ void editor_toggle_play(Editor *self) {
   bool ok;
   if (audio_is_playing(self->audio)) {
     ok = audio_pause(self->audio);
+    self->loop_anchor_ms = -1;
   } else {
+    if (self->practice_loop) {
+      /* The loop is anchored where Play was pressed. */
+      const LyrollTimeMs at = audio_song_ms(self->audio);
+      self->loop_anchor_ms = at >= 0 ? at : 0;
+      self->loop_end_ms = self->loop_anchor_ms + self->seek_step_ms;
+    } else {
+      self->loop_anchor_ms = -1;
+    }
     /* Restart when the song has finished so the user can check it again. */
     if (audio_at_eos(self->audio)) {
       ok = audio_seek_ms(self->audio, 0) && audio_play(self->audio);
@@ -334,6 +357,11 @@ void editor_type_codepoint(Editor *self, uint32_t codepoint) {
   editor_sync_status(self);
 }
 
+LyrollTimeMs editor_seek_step(const Editor *self) {
+  g_return_val_if_fail(self != NULL, SETTINGS_DEFAULT_SEEK_MS);
+  return self->seek_step_ms;
+}
+
 void editor_apply_settings(Editor *self, const LyrollSettings *settings) {
   g_return_if_fail(self != NULL && settings != NULL);
 
@@ -354,12 +382,36 @@ void editor_apply_settings(Editor *self, const LyrollSettings *settings) {
   if (self->font_size != s.editor_font_size) {
     self->font_size = s.editor_font_size;
     lyric_render_set_font_size(
-        self->render, self->view_mode ? VIEW_FONT_SIZE : self->font_size);
+        self->render, self->view_mode ? self->view_font_size : self->font_size);
   }
   if (self->max_lines != s.lyric_max_lines) {
     self->max_lines = s.lyric_max_lines;
     editor_update_render_params(self);
   }
+  if (self->view_font_size != s.view_font_size ||
+      self->view_max_lines != s.view_max_lines) {
+    self->view_font_size = s.view_font_size;
+    self->view_max_lines = s.view_max_lines;
+    if (self->view_mode) {
+      lyric_render_set_font_size(self->render, self->view_font_size);
+    }
+    editor_update_render_params(self);
+  }
+  /* Choosing a highlight in Settings is an explicit choice, so it wins over
+   * the automatic rate rule and stays pinned afterwards. Changing only the
+   * speed never touches the setting. */
+  if (self->granularity != s.granularity) {
+    self->granularity = s.granularity;
+    self->granularity_pinned = true;
+    editor_update_render_params(self);
+  }
+  if (self->seek_step_ms != s.seek_step_ms) {
+    self->seek_step_ms = s.seek_step_ms;
+    refresh_seek_labels(self);
+  }
+  self->autosave_seconds = s.autosave_seconds;
+  self->follow_playhead = s.follow_playhead;
+  self->practice_loop = s.practice_loop;
 
   /* The rate takes effect on the next song; changing it mid-take would jar
    * playback without moving any letter. */
@@ -378,10 +430,11 @@ LyrollGranularity editor_granularity(const Editor *self) {
 
 static void editor_update_render_params(Editor *self) {
   LyricViewParams params = lyric_view_default_params();
-  params.max_lines = self->view_mode ? VIEW_MAX_LINES : self->max_lines;
+  params.max_lines = self->view_mode ? self->view_max_lines : self->max_lines;
   params.granularity = self->granularity;
   params.reveal_only = self->view_mode &&
                        self->granularity == LYROLL_GRANULARITY_LETTER;
+  params.follow_playhead = self->follow_playhead;
   /* A CoRoll take in fullscreen is a writing view: only the typed text, as if
    * it were being written. */
   lyric_render_set_writing(self->render,
@@ -414,7 +467,7 @@ void editor_set_view_mode(Editor *self, bool view_mode) {
   gtk_widget_set_margin_start(self->stage, view_mode ? 0 : 12);
   gtk_widget_set_margin_end(self->stage, view_mode ? 0 : 12);
   lyric_render_set_font_size(
-      self->render, view_mode ? VIEW_FONT_SIZE : self->font_size);
+      self->render, view_mode ? self->view_font_size : self->font_size);
   lyric_render_set_empty_text(
       self->render,
       view_mode ? "No timed lyrics yet."
@@ -782,12 +835,30 @@ static void on_play_clicked(GtkButton *button, gpointer user_data) {
 
 static void on_back_clicked(GtkButton *button, gpointer user_data) {
   (void)button;
-  editor_seek_relative(user_data, -5000);
+  Editor *self = user_data;
+  editor_seek_relative(self, -self->seek_step_ms);
 }
 
 static void on_forward_clicked(GtkButton *button, gpointer user_data) {
   (void)button;
-  editor_seek_relative(user_data, 5000);
+  Editor *self = user_data;
+  editor_seek_relative(self, self->seek_step_ms);
+}
+
+/* The two transport buttons say how far they jump. */
+static void refresh_seek_labels(Editor *self) {
+  if (self->back_button != NULL) {
+    char *text = g_strdup_printf("« %llds",
+                                 (long long)(self->seek_step_ms / 1000));
+    gtk_button_set_label(GTK_BUTTON(self->back_button), text);
+    g_free(text);
+  }
+  if (self->forward_button != NULL) {
+    char *text = g_strdup_printf("%llds »",
+                                 (long long)(self->seek_step_ms / 1000));
+    gtk_button_set_label(GTK_BUTTON(self->forward_button), text);
+    g_free(text);
+  }
 }
 
 static void on_slower_clicked(GtkButton *button, gpointer user_data) {
@@ -913,12 +984,37 @@ static void on_tick(LyrollTimeMs song_ms, bool position_valid,
   (void)position_valid;
   Editor *self = user_data;
   self->tick_count++;
+
+  /* Practice loop: rewind by one step each time the playhead has moved a step
+   * past where the loop started, so a phrase can be drilled without touching
+   * the transport. Only while playing, so pausing still pauses. */
+  if (self->practice_loop && self->loop_anchor_ms >= 0 && position_valid &&
+      audio_is_playing(self->audio) && song_ms >= self->loop_end_ms) {
+    if (audio_seek_ms(self->audio, self->loop_anchor_ms)) {
+      self->loop_end_ms = self->loop_anchor_ms + self->seek_step_ms;
+      /* A one-step loop near the end of the song can reach the end and stop
+       * the clock; restart so the drill keeps going. */
+      if (audio_at_eos(self->audio)) {
+        (void)audio_play(self->audio);
+      }
+    }
+  }
+
   if (self->take != NULL) {
     (void)editor_coroll_tick(self);
   }
   editor_sync_status(self);
-  if (self->dirty && self->tick_count % 30 == 0) {
-    editor_save(self);
+  /* Autosave is off at zero; otherwise every N seconds. The tick is 33 ms, so
+   * round instead of truncating 1000/33 to 30, which would drift a little
+   * faster than the chosen interval. */
+  if (self->dirty && self->autosave_seconds > 0) {
+    const unsigned ticks = (unsigned)(((long long)self->autosave_seconds *
+                                           1000LL +
+                                       TICK_MS / 2) /
+                                      TICK_MS);
+    if (ticks > 0 && self->tick_count % ticks == 0) {
+      editor_save(self);
+    }
   }
 }
 
@@ -932,7 +1028,8 @@ static GtkWidget *make_transport(Editor *self) {
   gtk_widget_set_margin_end(bar, 12);
 
   GtkWidget *back = gtk_button_new_with_label("« 5s");
-  gtk_widget_set_tooltip_text(back, "Back 5 seconds (Ctrl+Left)");
+  self->back_button = back;
+  gtk_widget_set_tooltip_text(back, "Back (Ctrl+Left)");
   g_signal_connect(back, "clicked", G_CALLBACK(on_back_clicked), self);
   gtk_box_append(GTK_BOX(bar), back);
 
@@ -943,7 +1040,8 @@ static GtkWidget *make_transport(Editor *self) {
                    self);
   gtk_box_append(GTK_BOX(bar), self->play_button);
 
-  GtkWidget *forward = gtk_button_new_with_label("5s »");
+  GtkWidget *forward = gtk_button_new_with_label("5s \u00bb");
+  self->forward_button = forward;
   gtk_widget_set_tooltip_text(forward, "Forward 5 seconds (Ctrl+Right)");
   g_signal_connect(forward, "clicked", G_CALLBACK(on_forward_clicked), self);
   gtk_box_append(GTK_BOX(bar), forward);
@@ -1001,6 +1099,13 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
   self->lyric_area = lyric_render_widget(self->render);
   self->font_size = SETTINGS_DEFAULT_EDITOR_FONT;
   self->max_lines = SETTINGS_DEFAULT_EDITOR_LINES;
+  const LyrollSettings defaults = settings_defaults();
+  self->view_font_size = defaults.view_font_size;
+  self->view_max_lines = defaults.view_max_lines;
+  self->seek_step_ms = defaults.seek_step_ms;
+  self->autosave_seconds = defaults.autosave_seconds;
+  self->follow_playhead = defaults.follow_playhead;
+  self->practice_loop = defaults.practice_loop;
   self->default_rate = SETTINGS_DEFAULT_RATE;
   lyric_render_set_font_size(self->render, self->font_size);
   LyricViewParams params = lyric_view_default_params();

@@ -17,6 +17,7 @@ LyricViewParams lyric_view_default_params(void) {
       .max_lines = 4,
       .granularity = LYROLL_GRANULARITY_LETTER,
       .reveal_only = false,
+      .follow_playhead = true,
   };
   return p;
 }
@@ -224,7 +225,14 @@ bool lyric_view_build(const LyricBuffer *lb, const char *utf8,
   const size_t current = lyric_view_line_of_char(lb, revealed);
   const size_t max_lines = (params->max_lines == 0) ? 1 : params->max_lines;
   size_t first = 0;
-  if (current + 1 > max_lines) {
+  if (!params->follow_playhead && total > max_lines) {
+    /* Keep the window still: page down a whole screen when the current line
+     * would otherwise fall off the bottom. */
+    first = (current / max_lines) * max_lines;
+    if (first + max_lines > total) {
+      first = total - max_lines;
+    }
+  } else if (current + 1 > max_lines) {
     first = current + 1 - max_lines;
   }
   size_t shown = params->reveal_only ? current + 1 - first : total - first;
