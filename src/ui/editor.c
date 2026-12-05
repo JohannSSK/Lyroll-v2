@@ -24,7 +24,8 @@ static const unsigned RATE_COUNT = G_N_ELEMENTS(RATES);
 /* Coalesce scrubber motion into one flushing seek after the user pauses. */
 #define SCALE_SEEK_DELAY_MS 100
 #define VIEW_FONT_SIZE 48.0
-#define VIEW_MAX_LINES 6
+/* Fullscreen shows only the line being sung: no lines above it. */
+#define VIEW_MAX_LINES 1
 
 struct Editor {
   Audio *audio;     /* borrowed */
