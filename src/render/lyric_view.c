@@ -177,14 +177,39 @@ bool lyric_view_build(const LyricBuffer *lb, const char *utf8,
   view->highlight_index = (size_t)-1;
   view->reveal_only = params->reveal_only;
 
-  const size_t revealed = lb_visible_count(lb, t_ms);
+  /* Normal mode appends as the user types, so the revealed text is a prefix.
+   * A CoRoll take is performed line by line and can end up out of time order,
+   * so each character is revealed on its own merit and the highlight is the
+   * character most recently due. */
+  const size_t revealed = lb_visible_count_any(lb, t_ms, lb->len);
   view->complete = (revealed == lb->len);
-  view->revealed.start_byte = 0;
-  view->revealed.end_byte = lyric_view_bytes_for_chars(utf8, revealed);
-  if (revealed > 0) {
-    view->highlight_index = revealed - 1;
-    view->highlight = highlight_span(lb, utf8, revealed - 1,
-                                     params->granularity);
+  if (lb->coroll) {
+    view->revealed.start_byte = 0;
+    /* A CoRoll view is not a prefix: the renderer draws characters
+     * individually, so the whole text counts as revealed and per-character
+     * timing decides what is visible. */
+    view->revealed.end_byte = lyric_view_bytes_for_chars(utf8, lb->len);
+    size_t latest = (size_t)-1;
+    LyrollTimeMs best = 0;
+    for (size_t i = 0; i < lb->len; i++) {
+      const LyrollTimeMs t = lb->items[i].corrected_time_ms;
+      if (t <= t_ms && (latest == (size_t)-1 || t >= best)) {
+        best = t;
+        latest = i;
+      }
+    }
+    if (latest != (size_t)-1) {
+      view->highlight_index = latest;
+      view->highlight = highlight_span(lb, utf8, latest, params->granularity);
+    }
+  } else {
+    view->revealed.start_byte = 0;
+    view->revealed.end_byte = lyric_view_bytes_for_chars(utf8, revealed);
+    if (revealed > 0) {
+      view->highlight_index = revealed - 1;
+      view->highlight = highlight_span(lb, utf8, revealed - 1,
+                                       params->granularity);
+    }
   }
 
   Line *all = NULL;

@@ -10,7 +10,7 @@
 /* SQLite persistence: songs + letters. GLib and SQLite, no UI.
  * Schema is documented in docs/FORMAT.md. */
 
-#define DB_SCHEMA_VERSION 2
+#define DB_SCHEMA_VERSION 3
 
 typedef struct Db Db;
 
@@ -21,6 +21,9 @@ typedef struct {
   char *original_path; /* where it was imported from (informational); NULL ok */
   LyrollTimeMs duration_ms; /* 0 if unknown */
   int64_t created_at;       /* unix seconds */
+  /* True when the lyrics came from an .lrc through CoRoll: the text is fixed
+   * and the take may be out of time order. */
+  bool coroll;
 } SongRecord;
 
 typedef enum { DB_OK, DB_NOT_FOUND, DB_ERROR } DbStatus;
@@ -60,3 +63,11 @@ bool db_load_settings(Db *db, LyrollSettings *out);
 /* Replace the settings row, clamping first. Returns false on a failed write;
  * the caller keeps what the user saw and reports the failure. */
 bool db_save_settings(Db *db, const LyrollSettings *settings);
+
+/* Whether this song is performed in CoRoll (fixed .lrc text, performed
+ * timing). False for songs that predate CoRoll. */
+bool db_song_coroll(Db *db, const char *song_id, bool *out);
+
+/* Switch a song between normal and CoRoll. The letters are not touched; the
+ * caller is responsible for replacing them when the text comes from an .lrc. */
+bool db_set_song_coroll(Db *db, const char *song_id, bool coroll);

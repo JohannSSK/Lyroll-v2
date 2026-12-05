@@ -150,7 +150,7 @@ static void test_db_clamps_on_write(Db *db) {
 
 static void test_schema_version_bumped(Db *db) {
   assert(db_user_version(db) == DB_SCHEMA_VERSION);
-  assert(DB_SCHEMA_VERSION == 2);
+  assert(DB_SCHEMA_VERSION == 3);
 }
 
 /* A v1 database is just songs + letters. Migrating it must keep both and add
@@ -181,11 +181,12 @@ static void test_migrate_from_v1(const char *dir) {
 
   Db *db = db_open(path);
   assert(db != NULL);
-  assert(db_user_version(db) == 2);
+  assert(db_user_version(db) == 3);
 
   /* The song and both letters survived. */
   SongRecord song = {0};
   assert(db_get_song(db, "s1", &song) == DB_OK);
+  assert(!song.coroll); /* the v1 songs table had no such column */
   assert(strcmp(song.title, "Kept") == 0);
   assert(song.duration_ms == 5000);
   LyricBuffer lb;

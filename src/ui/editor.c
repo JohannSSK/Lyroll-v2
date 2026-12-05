@@ -3,6 +3,8 @@
 #include <math.h>
 #include <string.h>
 
+#include "core/coroll.h"
+#include "core/lrc.h"
 #include "settings/settings.h"
 #include "ui/lyric_render.h"
 /* Playback rates offered by the UI. Down to 0.25x so there is room to type
@@ -70,6 +72,12 @@ struct Editor {
   bool ticking; /* the audio tick is installed on our behalf */
   unsigned tick_count;
   char last_error[256];
+
+  /* CoRoll: the text is fixed by an .lrc and the user performs only the
+   * timing. `take` is non-NULL exactly while a take is live. */
+  CoRoll *take;
+  bool coroll_mode; /* the open song is performed in CoRoll */
+  char *lrc_name;   /* file name, for the header */
 
   EditorDirtyFn dirty_fn;
   void *dirty_data;
@@ -162,6 +170,27 @@ void editor_sync_status(Editor *self) {
       text = g_strdup_printf("Audio error: %s", err);
     } else if (self->last_error[0] != '\0') {
       text = g_strdup(self->last_error);
+    } else if (self->take != NULL) {
+      const CoRollTally tally = coroll_tally(self->take);
+      const size_t placed = self->take->cursor;
+      if (self->take->complete) {
+        text = g_strdup_printf(
+            "Take complete · %zu pressed, %zu filled in · Save keeps it",
+            tally.pressed, tally.filled);
+      } else if (placed == 0) {
+        text = g_strdup(playing
+                            ? "CoRoll — press any key as each word arrives."
+                            : "CoRoll — press Play, then hit any key in time "
+                              "with the words.");
+      } else {
+        text = g_strdup_printf(
+            "CoRoll %zu / %zu placed · %zu by you · press any key",
+            placed, self->take->char_count, tally.pressed);
+      }
+    } else if (self->coroll_mode) {
+      const char *name = self->lrc_name != NULL ? self->lrc_name : "an .lrc";
+      text = g_strdup_printf(
+          "CoRoll song · import its .lrc again to perform it (was %s)", name);
     } else if (self->buffer.len == 0) {
       text = g_strdup(playing
                           ? "Listening — type the lyrics as you hear them."
@@ -407,6 +436,216 @@ void editor_backspace(Editor *self) {
   }
 }
 
+/* ---- CoRoll ---------------------------------------------------------- */
+
+void editor_coroll_stop(Editor *self) {
+  if (self == NULL) {
+    return;
+  }
+  if (self->take != NULL) {
+    coroll_free(self->take);
+    g_free(self->take);
+    self->take = NULL;
+  }
+}
+
+bool editor_coroll_active(const Editor *self) {
+  return self != NULL && self->take != NULL;
+}
+
+bool editor_is_coroll(const Editor *self) {
+  return self != NULL && self->coroll_mode;
+}
+
+const char *editor_coroll_source(const Editor *self) {
+  if (self == NULL || self->take == NULL || self->lrc_name == NULL) {
+    return NULL;
+  }
+  return self->lrc_name;
+}
+
+/* Replace the buffer with the take, fully timed, as it stands. */
+static void coroll_push(Editor *self) {
+  if (self->take == NULL) {
+    return;
+  }
+  LyricBuffer fresh;
+  lb_init(&fresh);
+  if (!coroll_result(self->take, &fresh)) {
+    lb_free(&fresh);
+    return;
+  }
+  fresh.coroll = true;
+  lb_free(&self->buffer);
+  self->buffer = fresh;
+  push_render_buffer(self);
+}
+
+bool editor_coroll_load(Editor *self, const char *lrc_path) {
+  g_return_val_if_fail(self != NULL && lrc_path != NULL, false);
+  if (!editor_has_song(self)) {
+    return false;
+  }
+
+  char *error = NULL;
+  char *text = lrc_read_file(lrc_path, &error);
+  if (text == NULL) {
+    char *msg = g_strdup_printf("Could not read the .lrc file: %s",
+                                error != NULL ? error : "unknown error");
+    g_strlcpy(self->last_error, msg, sizeof self->last_error);
+    g_free(msg);
+    editor_sync_status(self);
+    return false;
+  }
+  Lrc lrc;
+  const bool parsed = lrc_parse(text, &lrc);
+  free(text);
+  if (!parsed) {
+    g_strlcpy(self->last_error,
+              "That .lrc has no lyric lines Lyroll can read.",
+              sizeof self->last_error);
+    editor_sync_status(self);
+    return false;
+  }
+
+  CoRoll *take = g_new0(CoRoll, 1);
+  if (!coroll_begin(take, &lrc)) {
+    g_free(take);
+    lrc_free(&lrc);
+    g_strlcpy(self->last_error, "The .lrc could not be prepared.",
+              sizeof self->last_error);
+    editor_sync_status(self);
+    return false;
+  }
+  lrc_free(&lrc);
+
+  editor_coroll_stop(self);
+  self->take = take;
+  self->coroll_mode = true;
+  g_free(self->lrc_name);
+  self->lrc_name = g_path_get_basename(lrc_path);
+
+  /* Show the whole text straight away, at its anchor times: the user is
+   * performing timing, not transcribing, so the words are never a surprise. */
+  coroll_push(self);
+  self->buffer.coroll = true;
+  (void)db_set_song_coroll(self->db, self->song_id, true);
+  self->dirty = true; /* the letters are now the LRC's, so persist them */
+  mark_dirty(self);
+  self->last_error[0] = '\0';
+  editor_sync_status(self);
+  return true;
+}
+
+bool editor_coroll_key(Editor *self) {
+  if (self == NULL || !editor_has_song(self) || self->take == NULL) {
+    return false;
+  }
+  const LyrollTimeMs now = audio_song_ms(self->audio);
+  if (!coroll_press(self->take, now, NULL)) {
+    return false;
+  }
+  coroll_push(self);
+  self->dirty = true;
+  mark_dirty(self);
+  editor_sync_status(self);
+  if (self->take->complete) {
+    /* Finishing the text is the end of the take: stop the song so the user
+     * sees that nothing more is expected. */
+    (void)audio_pause(self->audio);
+    g_strlcpy(self->last_error,
+              "Take complete — press Save to keep it, or Play to take it "
+              "again.",
+              sizeof self->last_error);
+    editor_sync_status(self);
+  }
+  return true;
+}
+
+bool editor_coroll_tick(Editor *self) {
+  if (self == NULL || self->take == NULL) {
+    return false;
+  }
+  const LyrollTimeMs now = audio_song_ms(self->audio);
+  bool changed = coroll_advance(self->take, now);
+  if (!changed && !self->take->complete) {
+    return false;
+  }
+  coroll_push(self);
+  self->dirty = true;
+  mark_dirty(self);
+  return true;
+}
+
+bool editor_coroll_finish(Editor *self) {
+  if (self == NULL || self->take == NULL || self->take->complete) {
+    return false;
+  }
+  const LyrollTimeMs end = self->duration_ms > 0 ? self->duration_ms
+                                                 : audio_song_ms(self->audio);
+  if (!coroll_finish(self->take, end)) {
+    return false;
+  }
+  coroll_push(self);
+  self->buffer.coroll = true;
+  self->dirty = true;
+  mark_dirty(self);
+  editor_sync_status(self);
+  return true;
+}
+
+void editor_coroll_restart(Editor *self) {
+  g_return_if_fail(self != NULL);
+  if (self->take == NULL) {
+    return;
+  }
+  /* Keep the text but drop every timing decision, so the take can be
+   * performed again. The line table is copied out because coroll_begin()
+   * replaces the take's contents. */
+  Lrc lrc;
+  lrc_init(&lrc);
+  const size_t n = self->take->line_count;
+  bool ok = n > 0;
+  if (ok) {
+    lrc.lines = g_new0(LrcLine, n);
+    lrc.len = n;
+    lrc.cap = n;
+    for (size_t i = 0; i < n; i++) {
+      lrc.lines[i].text = g_strdup(self->take->lines[i].text);
+      lrc.lines[i].time_ms = self->take->lines[i].time_ms;
+    }
+  }
+  if (ok) {
+    ok = coroll_begin(self->take, &lrc);
+  }
+  lrc_free(&lrc);
+  if (!ok) {
+    editor_coroll_stop(self);
+    return;
+  }
+  coroll_push(self);
+  self->buffer.coroll = true;
+  self->dirty = true;
+  mark_dirty(self);
+  self->last_error[0] = '\0';
+  editor_set_rate(self, self->default_rate);
+  editor_sync_status(self);
+}
+
+void editor_coroll_exit(Editor *self) {
+  g_return_if_fail(self != NULL);
+  editor_coroll_stop(self);
+  self->coroll_mode = false;
+  g_clear_pointer(&self->lrc_name, g_free);
+  if (self->song_id != NULL) {
+    (void)db_set_song_coroll(self->db, self->song_id, false);
+  }
+  self->buffer.coroll = false;
+  push_render_buffer(self);
+  self->last_error[0] = '\0';
+  editor_sync_status(self);
+}
+
 void editor_clear_letters(Editor *self) {
   g_return_if_fail(self != NULL);
   if (!editor_has_song(self)) {
@@ -438,6 +677,15 @@ bool editor_save(Editor *self) {
   }
   if (!self->dirty) {
     return true;
+  }
+  /* A take in progress is not a result: the characters past the cursor still
+   * carry their line's anchor time, so saving now would store a half-performed
+   * line as if it had been sung. Only a finished take is persisted. */
+  if (self->take != NULL && !self->take->complete) {
+    if (self->save_label != NULL) {
+      gtk_label_set_text(GTK_LABEL(self->save_label), "take in progress");
+    }
+    return false;
   }
   if (!db_save_letters(self->db, self->song_id, &self->buffer)) {
     if (self->save_label != NULL) {
@@ -549,6 +797,18 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller,
   if ((state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK)) != 0) {
     return GDK_EVENT_PROPAGATE;
   }
+  /* In CoRoll the words are fixed: any key, in any order, just says "this
+   * character happens now". Modifier-only and dead keys are ignored so a
+   * stray Shift does not eat a letter. */
+  if (editor_coroll_active(self)) {
+    const gunichar cp = gdk_keyval_to_unicode(keyval);
+    if (cp == 0 && keyval != GDK_KEY_space && keyval != GDK_KEY_Return) {
+      return GDK_EVENT_PROPAGATE;
+    }
+    (void)editor_coroll_key(self);
+    return GDK_EVENT_STOP;
+  }
+
   if (keyval == GDK_KEY_BackSpace) {
     editor_backspace(self);
     return GDK_EVENT_STOP;
@@ -573,6 +833,9 @@ static void on_tick(LyrollTimeMs song_ms, bool position_valid,
   (void)position_valid;
   Editor *self = user_data;
   self->tick_count++;
+  if (self->take != NULL) {
+    (void)editor_coroll_tick(self);
+  }
   editor_sync_status(self);
   if (self->dirty && self->tick_count % 30 == 0) {
     editor_save(self);
@@ -843,10 +1106,17 @@ bool editor_open_song(Editor *self, const SongRecord *song) {
   self->song_title = g_strdup(song->title != NULL ? song->title : "Untitled");
   self->duration_ms = song->duration_ms;
 
+  editor_coroll_stop(self);
+  self->coroll_mode = song->coroll;
+  g_clear_pointer(&self->lrc_name, g_free);
+
   if (!db_load_letters(self->db, song->id, &self->buffer)) {
     gtk_label_set_text(GTK_LABEL(self->status_label),
                        "Could not load the saved letters.");
   }
+  /* The flag is stored with the song; db_load_letters applies it, but a
+   * freshly inserted song has none yet, so fall back to the record. */
+  self->buffer.coroll = song->coroll || self->buffer.coroll;
   push_render_buffer(self);
 
   gtk_label_set_text(GTK_LABEL(self->title_label), self->song_title);
@@ -899,6 +1169,9 @@ void editor_close_song(Editor *self) {
     self->ticking = false;
   }
   (void)audio_pause(self->audio);
+  editor_coroll_stop(self);
+  self->coroll_mode = false;
+  g_clear_pointer(&self->lrc_name, g_free);
   g_free(self->song_id);
   self->song_id = NULL;
   g_free(self->song_title);

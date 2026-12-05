@@ -119,6 +119,14 @@ static bool migrate(sqlite3 *h) {
                  " default_rate REAL NOT NULL)");
   }
 
+  if (ok && v < 3) {
+    /* CoRoll takes are stored in the same letters table, but a reopened take
+     * must render like one: unplaced characters stay hidden, and text may be
+     * out of time order. */
+    ok = exec(h, "ALTER TABLE songs ADD COLUMN coroll INTEGER NOT NULL"
+                 " DEFAULT 0");
+  }
+
   ok = ok && exec(h, "PRAGMA user_version = " G_STRINGIFY(DB_SCHEMA_VERSION));
   if (!ok) {
     exec(h, "ROLLBACK");
@@ -183,7 +191,8 @@ bool db_insert_song(Db *db, const SongRecord *song) {
                        false);
   sqlite3_stmt *st =
       prepare(db->h, "INSERT INTO songs (id, title, asset_path, original_path,"
-                     " duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)");
+                     " duration_ms, created_at, coroll)"
+                     " VALUES (?, ?, ?, ?, ?, ?, ?)");
   if (st == NULL) {
     return false;
   }
@@ -191,7 +200,8 @@ bool db_insert_song(Db *db, const SongRecord *song) {
             bind_text(st, 3, song->asset_path) &&
             bind_text(st, 4, song->original_path) &&
             sqlite3_bind_int64(st, 5, song->duration_ms) == SQLITE_OK &&
-            sqlite3_bind_int64(st, 6, song->created_at) == SQLITE_OK;
+            sqlite3_bind_int64(st, 6, song->created_at) == SQLITE_OK &&
+            sqlite3_bind_int(st, 7, song->coroll ? 1 : 0) == SQLITE_OK;
   if (ok && sqlite3_step(st) != SQLITE_DONE) {
     g_printerr("[db] insert song failed: %s\n", sqlite3_errmsg(db->h));
     ok = false;
@@ -207,10 +217,11 @@ static void read_song_row(sqlite3_stmt *st, SongRecord *out) {
   out->original_path = g_strdup((const char *)sqlite3_column_text(st, 3));
   out->duration_ms = sqlite3_column_int64(st, 4);
   out->created_at = sqlite3_column_int64(st, 5);
+  out->coroll = sqlite3_column_int(st, 6) != 0;
 }
 
 #define SONG_COLUMNS                                                           \
-  "id, title, asset_path, original_path, duration_ms, created_at"
+  "id, title, asset_path, original_path, duration_ms, created_at, coroll"
 
 DbStatus db_get_song(Db *db, const char *id, SongRecord *out) {
   g_return_val_if_fail(db != NULL && id != NULL && out != NULL, DB_ERROR);
@@ -391,7 +402,51 @@ bool db_load_letters(Db *db, const char *song_id, LyricBuffer *lb) {
   sqlite3_finalize(st);
   if (!ok) {
     lb_clear(lb);
+    return false;
   }
+  /* The mode lives on the song, so the caller does not have to remember it
+   * when reloading a take. */
+  bool coroll = false;
+  if (db_song_coroll(db, song_id, &coroll)) {
+    lb->coroll = coroll;
+  }
+  return true;
+}
+
+/* ---- CoRoll mode ----------------------------------------------------- */
+
+bool db_song_coroll(Db *db, const char *song_id, bool *out) {
+  g_return_val_if_fail(db != NULL && song_id != NULL && out != NULL, false);
+  *out = false;
+  sqlite3_stmt *st =
+      prepare(db->h, "SELECT coroll FROM songs WHERE id = ?");
+  if (st == NULL) {
+    return false;
+  }
+  bool ok = bind_text(st, 1, song_id);
+  if (ok) {
+    const int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+      *out = sqlite3_column_int(st, 0) != 0;
+    } else if (rc != SQLITE_DONE) {
+      ok = false;
+    }
+  }
+  sqlite3_finalize(st);
+  return ok;
+}
+
+bool db_set_song_coroll(Db *db, const char *song_id, bool coroll) {
+  g_return_val_if_fail(db != NULL && song_id != NULL, false);
+  sqlite3_stmt *st =
+      prepare(db->h, "UPDATE songs SET coroll = ? WHERE id = ?");
+  if (st == NULL) {
+    return false;
+  }
+  bool ok = sqlite3_bind_int(st, 1, coroll ? 1 : 0) == SQLITE_OK &&
+            bind_text(st, 2, song_id) &&
+            sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
   return ok;
 }
 
