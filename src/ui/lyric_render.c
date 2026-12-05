@@ -150,26 +150,38 @@ static void draw_coroll_line(cairo_t *cr, PangoLayout *layout, const char *text,
   show_text(cr, layout, text, start_byte, cut, PALETTE.revealed, x, y);
 }
 
+/* Width in pixels of the single UTF-8 character starting at `at_byte`. */
+static double char_width(PangoLayout *layout, const char *text, size_t at_byte,
+                         size_t end_byte) {
+  if (at_byte >= end_byte) {
+    return 8.0; /* nothing left to measure: a caret-sized default */
+  }
+  size_t next = at_byte + 1;
+  while (next < end_byte && ((unsigned char)text[next] & 0xC0) == 0x80) {
+    next++;
+  }
+  return layout_text(layout, text, at_byte, next);
+}
+
 /* The caret: a small underline under the character about to be typed, or at
  * the end of the text when everything is done. */
 static void draw_caret(cairo_t *cr, PangoLayout *layout, const char *text,
                        size_t start_byte, size_t end_byte, size_t at_byte,
                        double x, double y) {
   const double offset = layout_text(layout, text, start_byte, at_byte);
-  const double width =
-      at_byte < end_byte
-          ? layout_text(layout, text, at_byte, end_byte) -
-                layout_text(layout, text, at_byte + 1, end_byte)
-          : 8.0;
+  double width = char_width(layout, text, at_byte, end_byte);
+  if (width < 3.0) {
+    width = 3.0;
+  }
   pango_layout_set_text(layout, "Ag", -1);
   PangoRectangle probe;
   pango_layout_get_pixel_extents(layout, NULL, &probe);
-  pango_layout_set_text(layout, text, -1);
   const double h = (double)probe.height;
   cairo_set_source_rgb(cr, PALETTE.caret[0], PALETTE.caret[1],
                        PALETTE.caret[2]);
-  cairo_rectangle(cr, x + offset, y + h * 0.92,
-                  width < 3.0 ? 3.0 : width, 2.0);
+  /* Positive width only: a negative rectangle draws leftwards and shows up as
+   * a stray mark before the caret. */
+  cairo_rectangle(cr, x + offset, y + h * 0.92, width, 2.0);
   cairo_fill(cr);
 }
 
@@ -248,15 +260,24 @@ static void draw_writing(cairo_t *cr, PangoLayout *layout,
     /* More lines than fit: keep the newest ones, as the editor does. */
     y = (double)height - block_h;
   }
+  /* Lines are left-aligned to a block centred as a whole. Centring each line on
+   * its own width would float a single character on a freshly started line out
+   * to the middle of the screen, which reads as a letter appearing by itself
+   * rather than as the start of a line. */
+  double widest = 0.0;
   for (size_t i = 0; i <= line; i++) {
     if (ends[i] > starts[i]) {
-      const double line_w = layout_text(layout, utf8, starts[i], ends[i]);
-      const double avail = (double)width;
-      double x = 0.0;
-      if (line_w < avail) {
-        x = (avail - line_w) * 0.5;
+      const double w = layout_text(layout, utf8, starts[i], ends[i]);
+      if (w > widest) {
+        widest = w;
       }
-      show_text(cr, layout, utf8, starts[i], ends[i], PALETTE.revealed, x, y);
+    }
+  }
+  const double block_x = lyric_view_block_x((double)width, widest);
+  for (size_t i = 0; i <= line; i++) {
+    if (ends[i] > starts[i]) {
+      show_text(cr, layout, utf8, starts[i], ends[i], PALETTE.revealed,
+                block_x, y);
     }
     y += line_h;
   }

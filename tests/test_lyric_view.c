@@ -409,6 +409,24 @@ static void test_coroll_first_char_when_scrolled(void) {
   lb_free(&lb);
 }
 
+/* A block of lines is centred as a whole and its lines share a left edge, so a
+ * freshly started one-character line begins where the others do. Centring each
+ * line on its own width put a lone character in the middle of the screen, which
+ * looked like a stray letter appearing by itself. */
+static void test_block_shares_left_edge(void) {
+  const double width = 900.0;
+  /* Widest line 600: the block starts at 150. */
+  assert(lyric_view_block_x(width, 600.0) == 150.0);
+  /* The short line uses the same edge rather than being centred on its own
+   * 20px width, which would be 440. */
+  assert(lyric_view_block_x(width, 600.0) != (width - 20.0) * 0.5);
+  /* A block wider than the view starts at the edge, never negative. */
+  assert(lyric_view_block_x(width, 1200.0) == 0.0);
+  /* Empty block sits at the left. */
+  assert(lyric_view_block_x(width, 0.0) == width * 0.5);
+}
+
+
 int main(void) {
   test_bytes_for_chars();
   test_line_of_char();
@@ -421,6 +439,7 @@ int main(void) {
   test_coroll_with_reveal_only();
   test_caret_crosses_line_break();
   test_coroll_first_char_when_scrolled();
+  test_block_shares_left_edge();
   test_empty_buffer();
   test_utf8_lines();
   return 0;

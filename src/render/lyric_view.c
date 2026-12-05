@@ -345,4 +345,9 @@ LyricCaretLine lyric_view_caret_line(const LyricView *view, size_t line_index,
   return out;
 }
 
-
+double lyric_view_block_x(double width, double widest) {
+  if (widest >= width) {
+    return 0.0;
+  }
+  return (width - widest) * 0.5;
+}
