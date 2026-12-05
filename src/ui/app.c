@@ -24,6 +24,7 @@ struct App {
 
   SettingsDialog *settings_dialog;
   LyrollSettings settings;
+  GtkWidget *coroll_badge; /* shown while the open song is a CoRoll take */
   char *open_song_id;
   char *db_error;
 };
@@ -79,6 +80,10 @@ void app_open_song(App *self, const char *song_id) {
   song_record_clear(&song);
 
   song_list_select(self->song_list, song_id);
+  if (self->coroll_badge != NULL) {
+    gtk_widget_set_visible(self->coroll_badge,
+                           editor_is_coroll(self->editor));
+  }
   if (!opened) {
     /* The editor already explained why; keep the selection so the user can
      * see which song failed. */
@@ -148,6 +153,147 @@ static void on_import_requested(void *user_data) {
   g_object_unref(filters);
   g_object_unref(filter);
   g_object_unref(dialog);
+}
+
+/* ---- CoRoll: importing an .lrc --------------------------------------- */
+
+/* The song whose text is about to be replaced, held across the async confirm
+ * and file dialogs. The user can switch songs while a dialog is open, so the
+ * target is captured when the action starts and never read from App state. */
+typedef struct {
+  App *app; /* borrowed; the dialogs are cancelled before the app goes away */
+  char *song_id;
+} CorollImport;
+
+static void coroll_import_free(CorollImport *imp) {
+  if (imp == NULL) {
+    return;
+  }
+  g_free(imp->song_id);
+  g_free(imp);
+}
+
+static void on_lrc_chosen(GObject *source, GAsyncResult *result,
+                          gpointer user_data) {
+  CorollImport *imp = user_data;
+  App *self = imp->app;
+  GError *error = NULL;
+  GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result,
+                                            &error);
+  if (file == NULL) {
+    g_clear_error(&error);
+    coroll_import_free(imp);
+    return;
+  }
+  char *path = g_file_get_path(file);
+  g_object_unref(file);
+
+  bool ok = false;
+  if (path != NULL) {
+    /* The take belongs to the song the user picked, even if they have moved
+     * on. Open it first so the editor has the right buffer and audio. */
+    if (imp->song_id != NULL &&
+        (self->open_song_id == NULL ||
+         strcmp(self->open_song_id, imp->song_id) != 0)) {
+      app_open_song(self, imp->song_id);
+    }
+    ok = editor_coroll_load(self->editor, path);
+  }
+  g_free(path);
+  if (ok && self->coroll_badge != NULL) {
+    gtk_widget_set_visible(self->coroll_badge, TRUE);
+  }
+
+  if (!ok) {
+    GtkAlertDialog *alert = gtk_alert_dialog_new(
+        "That file could not be used as the lyrics for this song.");
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+  }
+  coroll_import_free(imp);
+}
+
+static void choose_lrc_file(CorollImport *imp) {
+  App *self = imp->app;
+  GtkFileDialog *dialog = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dialog, "Choose the .lrc for CoRoll");
+  GtkFileFilter *filter = gtk_file_filter_new();
+  gtk_file_filter_set_name(filter, "LRC lyrics");
+  gtk_file_filter_add_pattern(filter, "*.lrc");
+  gtk_file_filter_add_pattern(filter, "*.LRC");
+  gtk_file_filter_add_mime_type(filter, "text/plain");
+  GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+  g_list_store_append(filters, filter);
+  gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+  gtk_file_dialog_set_default_filter(dialog, filter);
+  gtk_file_dialog_open(dialog, GTK_WINDOW(self->window), NULL,
+                       on_lrc_chosen, imp);
+  g_object_unref(filters);
+  g_object_unref(filter);
+  g_object_unref(dialog);
+}
+
+static void on_lrc_replace_confirmed(GObject *source, GAsyncResult *result,
+                                     gpointer user_data) {
+  CorollImport *imp = user_data;
+  GError *error = NULL;
+  const int choice =
+      gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, &error);
+  g_clear_error(&error);
+  if (choice != 1) {
+    coroll_import_free(imp);
+    return;
+  }
+  choose_lrc_file(imp);
+}
+
+/* Start a CoRoll take on the open song. The .lrc replaces its letters, so the
+ * user confirms first unless the song is empty. */
+static void on_coroll_import_requested(App *self) {
+  if (!editor_has_song(self->editor)) {
+    GtkAlertDialog *alert = gtk_alert_dialog_new(
+        "Open a song first, then import its .lrc to perform it in CoRoll.");
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+    return;
+  }
+
+  CorollImport *imp = g_new0(CorollImport, 1);
+  imp->app = self;
+  imp->song_id = g_strdup(editor_song_id(self->editor));
+
+  const LyricBuffer *lb = editor_buffer(self->editor);
+  if (lb == NULL || lb->len == 0) {
+    /* Nothing to lose: skip the confirmation. */
+    choose_lrc_file(imp);
+    return;
+  }
+
+  GtkAlertDialog *alert = gtk_alert_dialog_new(
+      "CoRoll replaces this song's current lyrics with the text of an .lrc. "
+      "You will then perform only the timing: every key you press places the "
+      "next character.");
+  const char *buttons[] = {"Cancel", "Choose .lrc…", NULL};
+  gtk_alert_dialog_set_buttons(alert, buttons);
+  gtk_alert_dialog_set_cancel_button(alert, 0);
+  gtk_alert_dialog_set_default_button(alert, 1);
+  gtk_alert_dialog_choose(alert, GTK_WINDOW(self->window), NULL,
+                          on_lrc_replace_confirmed, imp);
+  g_object_unref(alert);
+}
+
+static void on_coroll_restart_requested(App *self) {
+  if (!editor_coroll_active(self->editor)) {
+    return;
+  }
+  editor_coroll_restart(self->editor);
+}
+
+static void on_coroll_exit_requested(App *self) {
+  if (!editor_is_coroll(self->editor)) {
+    return;
+  }
+  editor_coroll_exit(self->editor);
 }
 
 static void on_remove_confirmed(GObject *source, GAsyncResult *result,
@@ -302,6 +448,8 @@ static void add_actions(App *self) {
       {"remove", "<primary><shift>Delete"},
       {"clear-letters", "<primary><shift>BackSpace"},
       {"toggle-granularity", "<primary>g"},
+      {"coroll", "<primary>l"},
+      {"coroll-restart", "<primary>r"},
       {"settings", "<primary>comma"},
       {NULL, NULL},
   };
@@ -390,6 +538,27 @@ static void on_toggle_granularity_action(GSimpleAction *action, GVariant *param,
   editor_toggle_granularity(((App *)user_data)->editor);
 }
 
+static void on_coroll_action(GSimpleAction *action, GVariant *param,
+                             gpointer user_data) {
+  (void)action;
+  (void)param;
+  on_coroll_import_requested(user_data);
+}
+
+static void on_coroll_restart_action(GSimpleAction *action, GVariant *param,
+                                     gpointer user_data) {
+  (void)action;
+  (void)param;
+  on_coroll_restart_requested(user_data);
+}
+
+static void on_coroll_exit_action(GSimpleAction *action, GVariant *param,
+                                  gpointer user_data) {
+  (void)action;
+  (void)param;
+  on_coroll_exit_requested(user_data);
+}
+
 static void on_settings_action(GSimpleAction *action, GVariant *param,
                                gpointer user_data) {
   (void)action;
@@ -412,6 +581,9 @@ static void install_window_actions(App *self) {
       {.name = "clear-letters", .activate = on_clear_letters_action},
       {.name = "toggle-granularity",
        .activate = on_toggle_granularity_action},
+      {.name = "coroll", .activate = on_coroll_action},
+      {.name = "coroll-restart", .activate = on_coroll_restart_action},
+      {.name = "coroll-exit", .activate = on_coroll_exit_action},
       {.name = "settings", .activate = on_settings_action},
   };
   /* Actions belong to the window so they only fire while it has focus. */
@@ -462,6 +634,28 @@ App *app_new(GtkApplication *gtk_app) {
   /* The settings button lives in the title bar so it is reachable with no
    * song open, which is exactly when the defaults matter. */
   GtkWidget *header = gtk_header_bar_new();
+
+  /* CoRoll lives next to Settings and is always visible, so the mode can be
+   * discovered without opening a menu. The badge tells the user which mode
+   * the open song is in. */
+  self->coroll_badge = gtk_label_new("CoRoll");
+  gtk_widget_add_css_class(self->coroll_badge, "caption");
+  gtk_widget_add_css_class(self->coroll_badge, "accent");
+  gtk_widget_set_tooltip_text(
+      self->coroll_badge,
+      "This song is in CoRoll: its text is fixed and you perform the timing");
+  gtk_widget_set_visible(self->coroll_badge, FALSE);
+
+  GtkWidget *coroll_button = gtk_button_new_with_label("CoRoll…");
+  gtk_widget_set_tooltip_text(
+      coroll_button,
+      "Perform an .lrc: import its text, then hit keys in time (Ctrl+L)");
+  gtk_widget_add_css_class(coroll_button, "flat");
+  g_signal_connect_swapped(coroll_button, "clicked",
+                           G_CALLBACK(on_coroll_import_requested), self);
+  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), coroll_button);
+  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), self->coroll_badge);
+
   GtkWidget *settings_button =
       gtk_button_new_from_icon_name("preferences-system-symbolic");
   gtk_widget_set_tooltip_text(settings_button, "Settings (Ctrl+,)");

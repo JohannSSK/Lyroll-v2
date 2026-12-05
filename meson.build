@@ -27,6 +27,8 @@ sqlite = dependency('sqlite3')
 # Toolkit-free core: stdlib only. No GTK, GStreamer, SQLite or GLib in here.
 core = static_library(
   'lyroll_core',
+  'src/core/coroll.c',
+  'src/core/lrc.c',
   'src/core/lyric_buffer.c',
   include_directories: inc,
 )
@@ -139,6 +141,22 @@ if get_option('tests')
     link_with: [core, render_lib],
   )
   test('lyric_view', test_lyric_view)
+
+  test_lrc = executable(
+    'test_lrc',
+    'tests/test_lrc.c',
+    include_directories: inc,
+    link_with: [core],
+  )
+  test('lrc', test_lrc)
+
+  test_coroll = executable(
+    'test_coroll',
+    'tests/test_coroll.c',
+    include_directories: inc,
+    link_with: [core],
+  )
+  test('coroll', test_coroll)
 
   test_correction = executable(
     'test_correction',

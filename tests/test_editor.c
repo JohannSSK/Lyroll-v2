@@ -502,6 +502,149 @@ static void test_editor_applies_settings(void) {
 }
 
 
+/* CoRoll end to end, with a real audio clock: import an .lrc, press keys at
+ * known song times, and read the take back. This is the integration the unit
+ * tests cannot cover: the editor, the clock and the database together. */
+static void test_coroll_take(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-coroll-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+  assert(!song.coroll);
+
+  /* A tiny .lrc whose lines fall inside the test wav. */
+  char *lrc_path = g_build_filename(dir, "take.lrc", NULL);
+  FILE *f = fopen(lrc_path, "wb");
+  assert(f != NULL);
+  const char *lrc =
+      "[ti:Test]\n"
+      "[00:00.50]hold the line\n"
+      "[00:01.50]and then let go\n";
+  assert(fwrite(lrc, 1, strlen(lrc), f) == strlen(lrc));
+  assert(fclose(f) == 0);
+
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  assert(editor_open_song(ed, &song));
+  assert(!editor_is_coroll(ed));
+  assert(!editor_coroll_active(ed));
+
+  assert(editor_coroll_load(ed, lrc_path));
+  assert(editor_is_coroll(ed));
+  assert(editor_coroll_active(ed));
+
+  /* The whole text is there from the start, at its anchor times. */
+  const LyricBuffer *lb = editor_buffer(ed);
+  char *text = lb_to_utf8(lb);
+  assert(strcmp(text, "hold the line\nand then let go") == 0);
+  free(text);
+  assert(lb->coroll);
+  /* The first line is stamped at 500 ms, so at t=0 nothing is due yet even
+   * though the whole text is present. */
+  assert(lb_visible_count(lb, 0) == 0);
+
+  /* A press before the first stamp is ignored: the text must not arrive
+   * early, and nothing moves off its anchor. */
+  assert(!editor_coroll_key(ed));
+  const LyricBuffer *after = editor_buffer(ed);
+  assert(after->items[0].corrected_time_ms == 500);
+
+  /* Seek to just inside line 1 and press a run of keys. */
+  assert(audio_seek_ms(audio, 600));
+  g_usleep(120 * 1000);
+  while (g_main_context_iteration(NULL, FALSE)) {
+  }
+
+  int placed = 0;
+  for (int i = 0; i < 40; i++) {
+    if (editor_coroll_key(ed)) {
+      placed++;
+    }
+    g_usleep(20 * 1000);
+    (void)editor_coroll_tick(ed);
+    while (g_main_context_iteration(NULL, FALSE)) {
+    }
+  }
+  assert(placed > 0);
+
+  /* Whatever was placed, the text never changed. */
+  lb = editor_buffer(ed);
+  text = lb_to_utf8(lb);
+  assert(strcmp(text, "hold the line\nand then let go") == 0);
+  free(text);
+
+  /* Every placed character is at or after its line's stamp. */
+  lb = editor_buffer(ed);
+  for (size_t i = 0; i < lb->len && i < 13; i++) {
+    assert(lb->items[i].corrected_time_ms >= 500);
+  }
+
+  /* Restart clears the timing but keeps the words. */
+  editor_coroll_restart(ed);
+  lb = editor_buffer(ed);
+  text = lb_to_utf8(lb);
+  assert(strcmp(text, "hold the line\nand then let go") == 0);
+  free(text);
+  assert(lb_visible_count(lb, 0) == 0);
+
+  /* Leaving CoRoll keeps the letters but drops the mode. */
+  editor_coroll_exit(ed);
+  assert(!editor_is_coroll(ed));
+  assert(!editor_coroll_active(ed));
+  bool stored_coroll = true;
+  assert(db_song_coroll(db, song_id, &stored_coroll));
+  assert(!stored_coroll);
+
+  /* Re-importing turns it back on and persists the flag. */
+  assert(editor_coroll_load(ed, lrc_path));
+  assert(editor_is_coroll(ed));
+  assert(db_song_coroll(db, song_id, &stored_coroll));
+  assert(stored_coroll);
+
+  /* A take in progress is not saved: the rest of the text still sits on its
+   * anchors, so persisting it now would store an unfinished line. */
+  assert(!editor_save(ed));
+
+  /* Finishing the take makes it savable. */
+  assert(editor_coroll_finish(ed));
+  assert(editor_save(ed));
+
+  /* A reopened song remembers it is a CoRoll song. */
+  editor_close_song(ed);
+  SongRecord again = {0};
+  assert(db_get_song(db, song_id, &again) == DB_OK);
+  assert(again.coroll);
+  assert(editor_open_song(ed, &again));
+  assert(editor_is_coroll(ed));
+  /* ...and reloads its letters with the flag, so replay renders correctly. */
+  assert(editor_buffer(ed)->coroll);
+  text = lb_to_utf8(editor_buffer(ed));
+  assert(strcmp(text, "hold the line\nand then let go") == 0);
+  free(text);
+
+  song_record_clear(&again);
+  editor_free(ed);
+  audio_free(audio);
+  song_record_clear(&song);
+  library_free(lib);
+  db_close(db);
+  g_free(lrc_path);
+  g_free(song_id);
+  g_free(db_path);
+  g_free(dir);
+}
+
 int main(void) {
   ensure_display();
   test_headless_cycle();
@@ -509,6 +652,7 @@ int main(void) {
   test_rate_range();
   test_settings_dialog_values();
   test_editor_applies_settings();
+  test_coroll_take();
   printf("ok\n");
   return 0;
 }

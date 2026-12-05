@@ -96,3 +96,22 @@ size_t lb_visible_count(const LyricBuffer *lb, int64_t t_ms) {
   }
   return n;
 }
+
+size_t lb_visible_count_any(const LyricBuffer *lb, int64_t t_ms, size_t limit) {
+  if (lb == NULL) {
+    return 0;
+  }
+  if (!lb->coroll) {
+    /* Normal mode has one time per character and appends as it goes, so the
+     * prefix is the answer and is cheaper to compute. */
+    return lb_visible_count(lb, t_ms);
+  }
+  const size_t end = limit < lb->len ? limit : lb->len;
+  size_t n = 0;
+  for (size_t i = 0; i < end; i++) {
+    if (lb->items[i].corrected_time_ms <= t_ms) {
+      n++;
+    }
+  }
+  return n;
+}

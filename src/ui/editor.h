@@ -89,3 +89,46 @@ void editor_sync_status(Editor *editor);
 LyrollGranularity editor_granularity(const Editor *editor);
 void editor_set_granularity(Editor *editor, LyrollGranularity granularity);
 void editor_toggle_granularity(Editor *editor);
+
+/* ---- CoRoll ---------------------------------------------------------- */
+
+/* CoRoll keeps the words of an .lrc and makes the user perform only the
+ * timing: every key press places the next character at that song time. These
+ * entry points let the App drive the mode from its own UI. */
+
+/* Load an .lrc into the open song and switch it to CoRoll. The previous
+ * letters are replaced by the LRC's text. Returns false and leaves a message
+ * in the editor's status line on failure. */
+bool editor_coroll_load(Editor *editor, const char *lrc_path);
+
+/* One key press. Returns true when it placed a character (which it always
+ * does while a take is live and the line has arrived). */
+bool editor_coroll_key(Editor *editor);
+
+/* Called by the audio tick: place anything whose window has closed. Returns
+ * true when the buffer changed. */
+bool editor_coroll_tick(Editor *editor);
+
+/* End the take now: everything still pending is placed at or before the end
+ * of the song, and the result becomes savable. Returns false when there is no
+ * take or it was already complete. */
+bool editor_coroll_finish(Editor *editor);
+
+/* Throw the timing away and perform the same text again. */
+void editor_coroll_restart(Editor *editor);
+
+/* Leave CoRoll and go back to typing the lyrics by hand. The letters stay
+ * where they are. */
+void editor_coroll_exit(Editor *editor);
+
+/* Drop the live take without touching the mode flag or the letters. */
+void editor_coroll_stop(Editor *editor);
+
+/* True while a take is being performed. */
+bool editor_coroll_active(const Editor *editor);
+
+/* True when the open song is (or was last saved) in CoRoll. */
+bool editor_is_coroll(const Editor *editor);
+
+/* Base name of the .lrc behind the live take, or NULL. */
+const char *editor_coroll_source(const Editor *editor);

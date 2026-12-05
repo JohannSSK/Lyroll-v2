@@ -22,6 +22,10 @@ typedef struct {
   TypedChar *items;
   size_t len;
   size_t cap;
+  /* True when the buffer came from CoRoll: the text is fixed by an .lrc and
+   * only the timing is the user's. Rendering uses it to keep unplaced
+   * characters hidden. Persisted, so a reopened take still behaves. */
+  bool coroll;
 } LyricBuffer;
 
 void lb_init(LyricBuffer *lb);
@@ -51,3 +55,18 @@ char *lb_to_utf8(const LyricBuffer *lb);
  * prefix whose corrected_time_ms <= t_ms. A pure function of (buffer, t), so
  * seeking backward gives exactly the same text as playing forward. */
 size_t lb_visible_count(const LyricBuffer *lb, int64_t t_ms);
+
+/* The same count, but only characters whose time is known. A CoRoll take is
+ * laid out line by line while the user works, so characters later in the text
+ * can be timed *earlier* than the ones before them; a take in progress also
+ * leaves characters sitting at their line's anchor until they are placed.
+ * Drawing a prefix would then reveal text that has not been performed yet.
+ *
+ * For a normal-mode buffer this equals lb_visible_count(). For a CoRoll buffer
+ * it counts characters whose corrected_time_ms <= t_ms, in any order: the user
+ * saw them, so they are on screen, regardless of their position in the text.
+ *
+ * Undone work is excluded: pass `limit` = cursor to hide characters past the
+ * take's progress, or `limit` = lb->len to show everything stored. */
+size_t lb_visible_count_any(const LyricBuffer *lb, int64_t t_ms,
+                            size_t limit);
