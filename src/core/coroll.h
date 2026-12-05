@@ -17,9 +17,10 @@
  *
  * There are no windows and no gating: a press always lands on the next
  * character, whenever it comes. Alt+Right can explicitly complete the current
- * or next whole word at once; no other text is filled in. If the song ends
- * first, the song time simply stops moving and the rest of the take collapses
- * to that final moment, so the result never runs past the audio.
+ * or next whole word at once; Alt+Left removes the previous word. No other
+ * text is filled in. If the song ends first, the song time simply stops moving
+ * and the rest of the take collapses to that final moment, so the result never
+ * runs past the audio.
  *
  * Pure C: no GTK, GStreamer, SQLite or GLib. The editor feeds it song time and
  * key presses; tests drive it with no audio at all. */
@@ -75,6 +76,9 @@ bool coroll_press_word(CoRoll *cr, LyrollTimeMs now_ms);
 /* Step back: the last typed character is un-typed. Works after the take is
  * complete. Returns false when nothing has been typed. */
 bool coroll_backspace(CoRoll *cr);
+
+/* Alt+Left: remove the preceding word and its adjacent whitespace. */
+bool coroll_backspace_word(CoRoll *cr);
 
 /* Note how far the song has got, so a take pinned to the end uses the real
  * end. Returns true when the take is complete. */

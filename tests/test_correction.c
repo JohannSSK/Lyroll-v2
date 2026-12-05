@@ -75,6 +75,20 @@ static void test_reveal_uses_corrected_time(void) {
   lb_free(&lb);
 }
 
+static void test_reveal_with_larger_offset(void) {
+  LyricBuffer lb;
+  lb_init(&lb);
+  g_assert_true(lb_push(&lb, 'a', 2000));
+  const TimingParams p = {.offset_ms = 1250};
+  timing_apply(&lb, &p);
+
+  /* The Settings offset shifts the corrected timestamp consumed by reveal. */
+  g_assert_cmpint(lb.items[0].corrected_time_ms, ==, 750);
+  g_assert_cmpint(lb_visible_count(&lb, 749), ==, 0);
+  g_assert_cmpint(lb_visible_count(&lb, 750), ==, 1);
+  lb_free(&lb);
+}
+
 static void test_reveal_empty(void) {
   LyricBuffer lb;
   lb_init(&lb);
@@ -90,6 +104,7 @@ int main(int argc, char **argv) {
                   test_apply_keeps_raw_and_does_not_drift);
   g_test_add_func("/timing/apply_order", test_apply_preserves_order);
   g_test_add_func("/reveal/uses_corrected", test_reveal_uses_corrected_time);
+  g_test_add_func("/reveal/larger_offset", test_reveal_with_larger_offset);
   g_test_add_func("/reveal/empty", test_reveal_empty);
   return g_test_run();
 }

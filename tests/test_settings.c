@@ -36,10 +36,13 @@ static void test_clamp_pulls_into_range(void) {
   assert(settings_clamp(&s));
   assert(s.timing_offset_ms == SETTINGS_OFFSET_MIN_MS);
 
-  /* Negative offsets are meaningful (letters later than typed), not errors. */
-  s.timing_offset_ms = -250;
+  /* Offsets beyond the old 500 ms cap are valid in either direction. */
+  s.timing_offset_ms = 1250;
   assert(!settings_clamp(&s));
-  assert(s.timing_offset_ms == -250);
+  assert(s.timing_offset_ms == 1250);
+  s.timing_offset_ms = -1250;
+  assert(!settings_clamp(&s));
+  assert(s.timing_offset_ms == -1250);
 
   s.lyric_max_lines = 0;
   assert(settings_clamp(&s));

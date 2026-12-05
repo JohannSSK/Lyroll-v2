@@ -120,6 +120,9 @@ bool editor_coroll_key(Editor *editor);
 /* Complete the current or next whole word at one song time (Alt+Right). */
 bool editor_coroll_word(Editor *editor);
 
+/* Un-type the preceding word and adjacent whitespace (Alt+Left). */
+bool editor_coroll_backspace_word(Editor *editor);
+
 /* Called by the audio tick: place anything whose window has closed. Returns
  * true when the buffer changed. */
 bool editor_coroll_tick(Editor *editor);

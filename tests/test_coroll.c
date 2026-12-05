@@ -243,6 +243,38 @@ static void test_backspace(void) {
   lrc_free(&lrc);
 }
 
+/* Word-backspace removes the previous word and its adjoining whitespace. */
+static void test_backspace_word(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]one two three\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(!coroll_backspace_word(&cr)); /* nothing typed yet */
+
+  assert(coroll_press_word(&cr, 10)); /* one */
+  assert(coroll_press_word(&cr, 20)); /* space + two */
+  assert(coroll_press(&cr, 30));      /* space before three */
+  assert(cr.cursor == 8);
+
+  assert(coroll_backspace_word(&cr));
+  assert(!cr.complete);
+  assert(cr.cursor == 3);
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "one") == 0);
+  free(typed);
+  for (size_t i = 3; i < 8; i++) {
+    assert(!cr.chars[i].placed);
+    assert(cr.chars[i].time_ms == 0);
+  }
+
+  /* The next character can be typed again with a fresh timestamp. */
+  assert(coroll_press(&cr, 77)); /* separator before two */
+  assert(cr.chars[3].time_ms == 77);
+
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
 /* A take that outlives the song collapses the remainder to the end, so the
  * stored result never runs past the audio and still starts where it should. */
 static void test_finish_collapses_to_the_end(void) {
@@ -391,6 +423,7 @@ int main(void) {
   test_enter_is_typed();
   test_no_auto_fill();
   test_backspace();
+  test_backspace_word();
   test_finish_collapses_to_the_end();
   test_types_ahead_of_the_song();
   test_result_round_trip();

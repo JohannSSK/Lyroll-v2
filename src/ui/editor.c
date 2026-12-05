@@ -196,11 +196,12 @@ void editor_sync_status(Editor *self) {
             coroll_line_of_cursor(self->take),
             coroll_line_count(self->take), total);
       } else if (typed == 0) {
-        text = g_strdup(playing
-                            ? "CoRoll — type at your own pace; Alt+Right "
-                              "completes a word."
-                            : "CoRoll — press Play or type; Alt+Right "
-                              "completes a word.");
+        text = g_strdup(
+            playing
+                ? "CoRoll — type at your own pace. ← undo one; → type one; "
+                  "Alt+← undoes a word, Alt+→ completes one."
+                : "CoRoll — press Play or type. ← undo one; → type one; "
+                  "Alt+← undoes a word, Alt+→ completes one.");
       } else {
         text = g_strdup_printf(
             "CoRoll · line %zu of %zu · %zu / %zu typed",
@@ -660,13 +661,13 @@ bool editor_coroll_word(Editor *self) {
   return editor_coroll_advance(self, true);
 }
 
-/* Backspace inside a take un-types the last character, so a wrong key is not
- * permanent. It is a correction, not a time. */
-bool editor_coroll_backspace(Editor *self) {
+static bool editor_coroll_undo(Editor *self, bool whole_word) {
   if (self == NULL || self->take == NULL) {
     return false;
   }
-  if (!coroll_backspace(self->take)) {
+  const bool removed = whole_word ? coroll_backspace_word(self->take)
+                                  : coroll_backspace(self->take);
+  if (!removed) {
     return false;
   }
   coroll_push(self);
@@ -674,6 +675,17 @@ bool editor_coroll_backspace(Editor *self) {
   mark_dirty(self);
   editor_sync_status(self);
   return true;
+}
+
+/* Backspace inside a take un-types the last character, so a wrong key is not
+ * permanent. It is a correction, not a time. */
+bool editor_coroll_backspace(Editor *self) {
+  return editor_coroll_undo(self, false);
+}
+
+/* Alt+Left un-types the preceding word. */
+bool editor_coroll_backspace_word(Editor *self) {
+  return editor_coroll_undo(self, true);
 }
 
 bool editor_coroll_tick(Editor *self) {
@@ -955,6 +967,24 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller,
     (void)editor_coroll_word(self);
     return GDK_EVENT_STOP;
   }
+  if (editor_coroll_active(self) && keyval == GDK_KEY_Left &&
+      (state & GDK_ALT_MASK) != 0 &&
+      (state & (GDK_CONTROL_MASK | GDK_SUPER_MASK)) == 0) {
+    (void)editor_coroll_backspace_word(self);
+    return GDK_EVENT_STOP;
+  }
+  if (editor_coroll_active(self) && keyval == GDK_KEY_Left &&
+      (state & (GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_ALT_MASK |
+                GDK_SUPER_MASK)) == 0) {
+    (void)editor_coroll_backspace(self);
+    return GDK_EVENT_STOP;
+  }
+  if (editor_coroll_active(self) && keyval == GDK_KEY_Right &&
+      (state & (GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_ALT_MASK |
+                GDK_SUPER_MASK)) == 0) {
+    (void)editor_coroll_key(self);
+    return GDK_EVENT_STOP;
+  }
   if (self->view_mode) {
     return GDK_EVENT_PROPAGATE;
   }
@@ -963,9 +993,9 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller,
   }
   /* In CoRoll the text is fixed and any key means "this character, now". The
    * key itself does not matter, so a wrong letter is harmless, but Enter is
-   * part of the text and is accepted like any other key. Backspace takes the
-   * last one back. Modifier-only and dead keys are ignored so a stray Shift
-   * does not eat a character. */
+   * part of the text and is accepted like any other key. Backspace and plain
+   * Left undo one character; Alt+Left undoes a word. Modifier-only and dead
+   * keys are ignored so a stray Shift does not eat a character. */
   if (editor_coroll_active(self)) {
     if (keyval == GDK_KEY_BackSpace) {
       (void)editor_coroll_backspace(self);

@@ -121,6 +121,36 @@ bool coroll_backspace(CoRoll *cr) {
   return true;
 }
 
+bool coroll_backspace_word(CoRoll *cr) {
+  if (cr == NULL || cr->cursor == 0) {
+    return false;
+  }
+
+  size_t end = cr->cursor;
+  while (end > 0 && is_word_separator(cr->text.items[end - 1].codepoint)) {
+    end--;
+  }
+  if (end == 0) {
+    return false;
+  }
+
+  size_t start = end;
+  while (start > 0 &&
+         !is_word_separator(cr->text.items[start - 1].codepoint)) {
+    start--;
+  }
+  while (start > 0 && is_word_separator(cr->text.items[start - 1].codepoint)) {
+    start--;
+  }
+
+  while (cr->cursor > start) {
+    if (!coroll_backspace(cr)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool coroll_tick(CoRoll *cr, LyrollTimeMs now_ms) {
   if (cr == NULL) {
     return false;
