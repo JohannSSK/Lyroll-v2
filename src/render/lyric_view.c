@@ -118,6 +118,10 @@ static size_t split_lines(const LyricBuffer *lb, const char *utf8, Line **out) {
 
 /* Byte span of the highlight for the letter at index, widened to the word or
  * line that contains it. */
+static bool is_word_separator(uint32_t codepoint) {
+  return codepoint == ' ' || codepoint == '\t' || codepoint == '\n';
+}
+
 static LyricSpan highlight_span(const LyricBuffer *lb, const char *utf8,
                                 size_t index,
                                 LyrollGranularity granularity) {
@@ -125,6 +129,13 @@ static LyricSpan highlight_span(const LyricBuffer *lb, const char *utf8,
   if (index >= lb->len) {
     return span;
   }
+  const uint32_t current = lb->items[index].codepoint;
+  if (current == '\n' ||
+      (granularity == LYROLL_GRANULARITY_WORD &&
+       is_word_separator(current))) {
+    return span; /* separators are revealed, but are not a word highlight */
+  }
+
   size_t first = index;
   size_t last = index; /* inclusive */
   if (granularity != LYROLL_GRANULARITY_LETTER) {
@@ -134,7 +145,7 @@ static LyricSpan highlight_span(const LyricBuffer *lb, const char *utf8,
         break;
       }
       const bool word_break = granularity == LYROLL_GRANULARITY_WORD &&
-                              (prev == ' ' || prev == '\t');
+                              is_word_separator(prev);
       if (word_break) {
         break;
       }
@@ -146,7 +157,7 @@ static LyricSpan highlight_span(const LyricBuffer *lb, const char *utf8,
         break;
       }
       if (granularity == LYROLL_GRANULARITY_WORD &&
-          (next == ' ' || next == '\t')) {
+          is_word_separator(next)) {
         break;
       }
       last++;
@@ -209,4 +220,49 @@ bool lyric_view_build(const LyricBuffer *lb, const char *utf8,
   view->first_line = first;
   free(all);
   return true;
+}
+
+LyricLineParts lyric_view_line_parts(const LyricView *view, LyricSpan line) {
+  LyricLineParts parts = {0};
+  if (view == NULL || line.end_byte <= line.start_byte) {
+    return parts;
+  }
+
+  size_t revealed_end = view->revealed.end_byte;
+  if (revealed_end < line.start_byte) {
+    revealed_end = line.start_byte;
+  } else if (revealed_end > line.end_byte) {
+    revealed_end = line.end_byte;
+  }
+
+  bool has_highlight =
+      view->highlight_index != (size_t)-1 &&
+      view->highlight.start_byte >= line.start_byte &&
+      view->highlight.start_byte < line.end_byte;
+  size_t highlight_start = view->highlight.start_byte;
+  size_t highlight_end = view->highlight.end_byte;
+  if (highlight_end > line.end_byte) {
+    highlight_end = line.end_byte;
+  }
+  if (highlight_start < line.start_byte || highlight_start > revealed_end ||
+      highlight_end <= highlight_start) {
+    has_highlight = false;
+  }
+
+  if (!has_highlight) {
+    parts.before = (LyricSpan){line.start_byte, revealed_end};
+    parts.highlight = (LyricSpan){revealed_end, revealed_end};
+    parts.after = (LyricSpan){revealed_end, revealed_end};
+    parts.pending = (LyricSpan){revealed_end, line.end_byte};
+    return parts;
+  }
+
+  const size_t after_end =
+      (revealed_end > highlight_end) ? revealed_end : highlight_end;
+  parts.before = (LyricSpan){line.start_byte, highlight_start};
+  parts.highlight = (LyricSpan){highlight_start, highlight_end};
+  parts.after = (LyricSpan){highlight_end, after_end};
+  parts.pending = (LyricSpan){after_end, line.end_byte};
+  parts.has_highlight = true;
+  return parts;
 }
