@@ -218,8 +218,13 @@ static void on_lrc_chosen(GObject *source, GAsyncResult *result,
     ok = editor_coroll_load(self->editor, path);
   }
   g_free(path);
-  if (ok && self->coroll_badge != NULL) {
-    gtk_widget_set_visible(self->coroll_badge, TRUE);
+  if (ok) {
+    if (self->coroll_badge != NULL) {
+      gtk_widget_set_visible(self->coroll_badge, TRUE);
+    }
+    /* The file chooser had focus and closing it leaves focus nowhere useful;
+     * a take that starts without keys reaching the editor is useless. */
+    editor_focus_text(self->editor);
   }
 
   if (!ok) {
@@ -305,6 +310,7 @@ static void on_coroll_restart_requested(App *self) {
     return;
   }
   editor_coroll_restart(self->editor);
+  editor_focus_text(self->editor);
 }
 
 static void on_coroll_exit_requested(App *self) {

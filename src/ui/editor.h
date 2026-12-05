@@ -113,6 +113,12 @@ bool editor_coroll_key(Editor *editor);
  * true when the buffer changed. */
 bool editor_coroll_tick(Editor *editor);
 
+/* Put keyboard focus back on the typing surface. Any control the user clicks
+ * (Play, a header button, the file chooser) takes focus away, and CoRoll
+ * listens on the editor, so a take that starts after a click must ask for
+ * focus explicitly or every key press goes nowhere. */
+void editor_focus_text(Editor *editor);
+
 /* End the take now: everything still pending is placed at or before the end
  * of the song, and the result becomes savable. Returns false when there is no
  * take or it was already complete. */

@@ -238,6 +238,11 @@ void editor_toggle_play(Editor *self) {
   } else {
     self->last_error[0] = '\0';
   }
+  /* Starting a take moves focus back to the lyrics: the Play button was just
+   * clicked, and CoRoll listens on the editor, not on the toolbar. */
+  if (ok && editor_coroll_active(self)) {
+    gtk_widget_grab_focus(self->lyric_area);
+  }
   editor_sync_status(self);
 }
 
@@ -575,6 +580,13 @@ bool editor_coroll_tick(Editor *self) {
   self->dirty = true;
   mark_dirty(self);
   return true;
+}
+
+void editor_focus_text(Editor *self) {
+  if (self == NULL) {
+    return;
+  }
+  gtk_widget_grab_focus(self->lyric_area);
 }
 
 bool editor_coroll_finish(Editor *self) {
