@@ -228,14 +228,18 @@ static void add_actions(App *self) {
       {"rate-faster", "<primary>Up"},
       {"back", "<primary>Left"},
       {"forward", "<primary>Right"},
+      {"import", "<primary>o"},
+      {"remove", "<primary><shift>Delete"},
+      {"clear-letters", "<primary><shift>BackSpace"},
+      {"toggle-granularity", "<primary>g"},
       {NULL, NULL},
   };
   for (size_t i = 0; app_shortcuts[i][0] != NULL; i++) {
     const char *name = app_shortcuts[i][0];
     const char *accels[] = {app_shortcuts[i][1], NULL};
-    gtk_application_set_accels_for_action(self->gtk_app,
-                                          g_strdup_printf("win.%s", name),
-                                          accels);
+    char *action = g_strdup_printf("win.%s", name);
+    gtk_application_set_accels_for_action(self->gtk_app, action, accels);
+    g_free(action);
   }
 }
 
@@ -283,6 +287,38 @@ static void on_forward_action(GSimpleAction *action, GVariant *param,
   editor_seek_relative(((App *)user_data)->editor, 5000);
 }
 
+static void on_import_action(GSimpleAction *action, GVariant *param,
+                             gpointer user_data) {
+  (void)action;
+  (void)param;
+  on_import_requested(user_data);
+}
+
+static void on_remove_action(GSimpleAction *action, GVariant *param,
+                             gpointer user_data) {
+  (void)action;
+  (void)param;
+  App *self = user_data;
+  const char *song_id = song_list_selected_id(self->song_list);
+  if (song_id != NULL) {
+    on_remove_requested(self, song_id);
+  }
+}
+
+static void on_clear_letters_action(GSimpleAction *action, GVariant *param,
+                                    gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_clear_letters(((App *)user_data)->editor);
+}
+
+static void on_toggle_granularity_action(GSimpleAction *action, GVariant *param,
+                                         gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_toggle_granularity(((App *)user_data)->editor);
+}
+
 static void install_window_actions(App *self) {
   /* Designated initialisers keep -Wmissing-field-initializers quiet and make
    * the unused GActionEntry fields explicit. */
@@ -293,6 +329,11 @@ static void install_window_actions(App *self) {
       {.name = "rate-faster", .activate = on_faster_action},
       {.name = "back", .activate = on_back_action},
       {.name = "forward", .activate = on_forward_action},
+      {.name = "import", .activate = on_import_action},
+      {.name = "remove", .activate = on_remove_action},
+      {.name = "clear-letters", .activate = on_clear_letters_action},
+      {.name = "toggle-granularity",
+       .activate = on_toggle_granularity_action},
   };
   /* Actions belong to the window so they only fire while it has focus. */
   GSimpleActionGroup *group = g_simple_action_group_new();

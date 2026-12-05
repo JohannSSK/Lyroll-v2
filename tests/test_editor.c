@@ -93,29 +93,49 @@ static void ensure_display(void) {
   }
 }
 
-/* Lyrics must still be capturable after a transport button takes focus. The
- * editor owns a capture-phase key controller on its root, so descendant
- * controls cannot intercept unmodified lyric characters first. */
-static bool editor_captures_keys_from_root(Editor *editor) {
+/* Find the editor's capture-phase key controller; the test can emit its
+ * signal directly to exercise the same key handler used by the UI. */
+static GtkEventController *editor_key_controller(Editor *editor) {
   GListModel *controllers =
       gtk_widget_observe_controllers(editor_widget(editor));
-  bool found = false;
+  GtkEventController *found = NULL;
   const guint count = g_list_model_get_n_items(controllers);
   for (guint i = 0; i < count; i++) {
     GtkEventController *controller = GTK_EVENT_CONTROLLER(
         g_list_model_get_item(controllers, i));
-    if (GTK_IS_EVENT_CONTROLLER_KEY(controller) &&
-        gtk_event_controller_get_propagation_phase(controller) ==
-            GTK_PHASE_CAPTURE) {
-      found = true;
-    }
-    g_object_unref(controller);
-    if (found) {
+    if (GTK_IS_EVENT_CONTROLLER_KEY(controller)) {
+      found = controller; /* keep the reference returned by get_item */
       break;
     }
+    g_object_unref(controller);
   }
   g_object_unref(controllers);
   return found;
+}
+
+static bool editor_captures_keys_from_root(Editor *editor) {
+  GtkEventController *controller = editor_key_controller(editor);
+  if (controller == NULL) {
+    return false;
+  }
+  const bool captures =
+      gtk_event_controller_get_propagation_phase(controller) ==
+      GTK_PHASE_CAPTURE;
+  g_object_unref(controller);
+  return captures;
+}
+
+static bool editor_send_key(Editor *editor, guint keyval,
+                            GdkModifierType modifiers) {
+  GtkEventController *controller = editor_key_controller(editor);
+  if (controller == NULL) {
+    return false;
+  }
+  gboolean handled = FALSE;
+  g_signal_emit_by_name(controller, "key-pressed", keyval, (guint)0,
+                        modifiers, &handled);
+  g_object_unref(controller);
+  return handled;
 }
 
 static void test_headless_cycle(void) {
@@ -143,6 +163,29 @@ static void test_headless_cycle(void) {
   Editor *ed = editor_new(audio, lib, db);
   assert(editor_captures_keys_from_root(ed));
   assert(editor_open_song(ed, &song));
+
+  /* A changed scrubber position must seek the paused player. */
+  const LyrollTimeMs scrub_target = song.duration_ms / 2;
+  gtk_range_set_value(GTK_RANGE(editor_position_scale(ed)),
+                      (double)scrub_target / (double)song.duration_ms);
+  g_usleep(150 * 1000);
+  while (g_main_context_iteration(NULL, FALSE)) {
+  }
+  const LyrollTimeMs scrub_result = audio_song_ms(audio);
+  assert(scrub_result >= scrub_target - 10 &&
+         scrub_result <= scrub_target + 10);
+
+  /* Enter is a newline character, and Backspace removes exactly one typed
+   * character through the real key controller. */
+  assert(editor_send_key(ed, GDK_KEY_Return, 0));
+  assert(editor_buffer(ed)->len == 1);
+  assert(editor_buffer(ed)->items[0].codepoint == '\n');
+  assert(editor_send_key(ed, GDK_KEY_BackSpace, 0));
+  assert(editor_buffer(ed)->len == 0);
+  assert(editor_send_key(ed, GDK_KEY_x, 0));
+  assert(editor_buffer(ed)->len == 1);
+  assert(editor_send_key(ed, GDK_KEY_BackSpace, 0));
+  assert(editor_buffer(ed)->len == 0);
 
   /* Author at 0.25x, the slow pass the docs describe. */
   editor_set_rate(ed, 0.25);
