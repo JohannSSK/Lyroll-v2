@@ -228,10 +228,17 @@ static void on_lrc_chosen(GObject *source, GAsyncResult *result,
   }
 
   if (!ok) {
-    GtkAlertDialog *alert = gtk_alert_dialog_new(
-        "That file could not be used as the lyrics for this song.");
+    /* Say why: a chooser that returns a path the sandbox cannot read is the
+     * difference between "this file is bad" and "this file is unreachable". */
+    const char *why = editor_last_error(self->editor);
+    char *msg = (why != NULL && why[0] != '\0')
+                    ? g_strdup(why)
+                    : g_strdup("That file could not be used as the lyrics for "
+                               "this song.");
+    GtkAlertDialog *alert = gtk_alert_dialog_new("%s", msg);
     gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
     g_object_unref(alert);
+    g_free(msg);
   }
   coroll_import_free(imp);
 }

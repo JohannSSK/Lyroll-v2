@@ -113,6 +113,10 @@ bool editor_coroll_key(Editor *editor);
  * true when the buffer changed. */
 bool editor_coroll_tick(Editor *editor);
 
+/* The most recent thing that went wrong in plain words (an .lrc that could not
+ * be read, playback that could not start). Empty when nothing has failed. */
+const char *editor_last_error(const Editor *editor);
+
 /* Put keyboard focus back on the typing surface. Any control the user clicks
  * (Play, a header button, the file chooser) takes focus away, and CoRoll
  * listens on the editor, so a take that starts after a click must ask for

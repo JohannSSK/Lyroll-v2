@@ -486,6 +486,13 @@ static void coroll_push(Editor *self) {
   push_render_buffer(self);
 }
 
+const char *editor_last_error(const Editor *self) {
+  if (self == NULL) {
+    return "";
+  }
+  return self->last_error;
+}
+
 bool editor_coroll_load(Editor *self, const char *lrc_path) {
   g_return_val_if_fail(self != NULL && lrc_path != NULL, false);
   if (!editor_has_song(self)) {
