@@ -10,13 +10,16 @@
 
 struct LyricWidget {
   GtkApplication *app; /* borrowed */
-  GtkWidget *window;
+  /* Owned. GtkWindow is a GtkWidget and starts with its floating reference
+   * sunk, but it is NOT owned by us until we add a ref: closing the window
+   * would then finalise it and leave this pointer dangling. We hold one ref
+   * for the life of the LyricWidget and drop it in lyric_widget_free(). */
+  GtkWindow *window;
   LyricRender *render;
   Audio *audio; /* borrowed; NULL stops following */
   guint tick_id;
   double font_size;
   size_t max_lines;
-  bool shown;
 };
 
 #define FOLLOW_TICK_MS 33
@@ -69,13 +72,19 @@ LyricWidget *lyric_widget_new(GtkApplication *app) {
   lyric_render_set_font_size(self->render, self->font_size);
   lyric_render_set_empty_text(self->render, "No song playing");
 
-  self->window = gtk_application_window_new(app);
+  self->window = GTK_WINDOW(gtk_application_window_new(app));
+  /* A display surface is closed far more often than the app is; closing it
+   * must hide it, not destroy it, or every later show would touch a dead
+   * window. hide-on-close does exactly that and keeps the widget alive. */
+  gtk_window_set_hide_on_close(self->window, TRUE);
+  /* Own it explicitly so the pointer stays valid if the window is destroyed
+   * by other means (compositor, gtk_window_destroy elsewhere). */
+  g_object_ref_sink(self->window);
   gtk_window_set_title(GTK_WINDOW(self->window), "Lyroll lyrics");
   gtk_window_set_child(GTK_WINDOW(self->window),
                        lyric_render_widget(self->render));
-  /* Display-only: the surface must never take keyboard focus. */
   /* Display-only: the surface never takes keyboard focus. */
-  gtk_widget_set_focusable(self->window, FALSE);
+  gtk_widget_set_focusable(GTK_WIDGET(self->window), FALSE);
   position_surface(self);
 
   return self;
@@ -90,7 +99,10 @@ void lyric_widget_free(LyricWidget *self) {
     self->tick_id = 0;
   }
   if (self->window != NULL) {
-    gtk_window_destroy(GTK_WINDOW(self->window));
+    /* Remove it from the application's window list, then release our ref.
+     * gtk_window_destroy() is the supported way to do the first half. */
+    gtk_window_destroy(self->window);
+    g_clear_object(&self->window);
   }
   lyric_render_free(self->render);
   g_free(self);
@@ -123,21 +135,31 @@ void lyric_widget_follow(LyricWidget *self, Audio *audio) {
   }
 }
 
+/* The window can be gone (app shutting down, compositor closing the surface)
+ * while the widget object is still referenced. Every entry point checks. */
+static bool have_window(const LyricWidget *self) {
+  return self != NULL && self->window != NULL && GTK_IS_WINDOW(self->window);
+}
+
 void lyric_widget_show(LyricWidget *self) {
-  g_return_if_fail(self != NULL);
-  gtk_window_present(GTK_WINDOW(self->window));
-  self->shown = true;
+  if (!have_window(self)) {
+    return;
+  }
+  gtk_window_present(self->window);
 }
 
 void lyric_widget_hide(LyricWidget *self) {
-  g_return_if_fail(self != NULL);
-  gtk_widget_set_visible(self->window, FALSE);
-  self->shown = false;
+  if (!have_window(self)) {
+    return;
+  }
+  gtk_widget_set_visible(GTK_WIDGET(self->window), FALSE);
 }
 
 void lyric_widget_toggle(LyricWidget *self) {
-  g_return_if_fail(self != NULL);
-  if (self->shown) {
+  if (!have_window(self)) {
+    return;
+  }
+  if (lyric_widget_is_visible(self)) {
     lyric_widget_hide(self);
   } else {
     lyric_widget_show(self);
@@ -145,8 +167,13 @@ void lyric_widget_toggle(LyricWidget *self) {
 }
 
 bool lyric_widget_is_visible(const LyricWidget *self) {
-  g_return_val_if_fail(self != NULL, false);
-  return self->shown;
+  if (!have_window(self)) {
+    return false;
+  }
+  /* Ask the window, not the flag: the user can close the surface directly,
+   * and a stale flag would then make the next toggle hide an already-hidden
+   * window instead of bringing it back. */
+  return gtk_widget_get_visible(GTK_WIDGET(self->window));
 }
 
 void lyric_widget_set_font_size(LyricWidget *self, double points) {

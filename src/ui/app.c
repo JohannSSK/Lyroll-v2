@@ -241,7 +241,12 @@ static gboolean on_close_requested(GtkWindow *window, gpointer user_data) {
   if (editor_has_song(self->editor)) {
     (void)editor_save(self->editor);
   }
-  return FALSE; /* let the default handler destroy the window */
+  /* The lyric widget is a second window in this application, and a
+   * GtkApplication keeps running while any window is open. Closing the main
+   * window is how the user quits, so ask the app to quit; the widget is torn
+   * down with everything else in app_free(). */
+  g_application_quit(G_APPLICATION(self->gtk_app));
+  return FALSE;
 }
 
 static void add_actions(App *self) {
