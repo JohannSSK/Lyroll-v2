@@ -15,6 +15,7 @@
 #include "library/library.h"
 #include "render/lyric_view.h"
 #include "ui/editor.h"
+#include "ui/settings_dialog.h"
 
 #include <gtk/gtk.h>
 
@@ -404,11 +405,119 @@ static void test_rate_range(void) {
   g_free(dir);
 }
 
+/* The settings page must show exactly what it will hand back: a value the
+ * user did not touch keeps its stored value, and Cancel-vs-Apply cannot
+ * silently drop a field. No window is shown, so this runs headlessly. */
+static void test_settings_dialog_values(void) {
+  LyrollSettings in = settings_defaults();
+  in.timing_offset_ms = -250;
+  in.lyric_max_lines = 7;
+  in.editor_font_size = 30.0;
+  in.default_rate = 0.5;
+
+  SettingsDialog *dlg = settings_dialog_new(NULL, &in);
+  assert(dlg != NULL);
+
+  const LyrollSettings out = settings_dialog_values(dlg);
+  assert(settings_equal(&in, &out));
+
+  /* Out-of-range stored values are repaired rather than shown as-is. */
+  LyrollSettings bad = settings_defaults();
+  bad.editor_font_size = 2.0;
+  bad.lyric_max_lines = 0;
+  bad.default_rate = 9.0;
+  settings_dialog_set_values(dlg, &bad);
+  const LyrollSettings repaired = settings_dialog_values(dlg);
+  assert(settings_valid(&repaired));
+  assert(repaired.editor_font_size == SETTINGS_FONT_MIN);
+  assert(repaired.lyric_max_lines == SETTINGS_LINES_MIN);
+  assert(repaired.default_rate <= SETTINGS_RATE_MAX);
+
+  /* Resetting after edits must bring every control back. */
+  settings_dialog_set_values(dlg, &in);
+  const LyrollSettings round_trip = settings_dialog_values(dlg);
+  assert(settings_equal(&in, &round_trip));
+
+  settings_dialog_free(dlg);
+}
+
+/* Applying settings reaches the panes: a new offset re-times the letters
+ * already captured, and the font/line count change the layout values. */
+static void test_editor_applies_settings(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-setapply-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  assert(editor_open_song(ed, &song));
+
+  LyrollSettings s = settings_defaults();
+  s.timing_offset_ms = 0;
+  editor_apply_settings(ed, &s);
+
+  assert(audio_play(audio));
+  author(ed, "ab", 60);
+  assert(audio_pause(audio));
+
+  const LyricBuffer *lb = editor_buffer(ed);
+  assert(lb->len == 2);
+  const LyrollTimeMs raw0 = lb->items[0].raw_time_ms;
+
+  /* Shift every letter 300 ms earlier, then back. Raw times never move. */
+  s.timing_offset_ms = 300;
+  editor_apply_settings(ed, &s);
+  lb = editor_buffer(ed);
+  assert(lb->items[0].raw_time_ms == raw0);
+  assert(lb->items[0].corrected_time_ms ==
+         timing_correct(raw0, &(TimingParams){.offset_ms = 300}));
+  const LyrollTimeMs shifted = lb->items[0].corrected_time_ms;
+
+  s.timing_offset_ms = -300;
+  editor_apply_settings(ed, &s);
+  lb = editor_buffer(ed);
+  assert(lb->items[0].corrected_time_ms >= shifted);
+
+  /* Re-applying the same values is a no-op, not a re-time. */
+  const LyrollTimeMs before = lb->items[0].corrected_time_ms;
+  editor_apply_settings(ed, &s);
+  assert(editor_buffer(ed)->items[0].corrected_time_ms == before);
+
+  s.editor_font_size = 33.0;
+  s.lyric_max_lines = 6;
+  editor_apply_settings(ed, &s);
+  assert(editor_font_size(ed) == 33.0);
+
+  editor_free(ed);
+  audio_free(audio);
+  song_record_clear(&song);
+  library_free(lib);
+  db_close(db);
+  g_free(song_id);
+  g_free(db_path);
+  g_free(dir);
+}
+
+
 int main(void) {
   ensure_display();
   test_headless_cycle();
   test_missing_asset_is_refused();
   test_rate_range();
+  test_settings_dialog_values();
+  test_editor_applies_settings();
   printf("ok\n");
   return 0;
 }

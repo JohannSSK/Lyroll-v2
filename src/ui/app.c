@@ -4,7 +4,9 @@
 #include "db/db.h"
 #include "library/library.h"
 #include "timing/timing.h"
+#include "settings/settings.h"
 #include "ui/editor.h"
+#include "ui/settings_dialog.h"
 #include "ui/song_list.h"
 
 #include <string.h>
@@ -20,6 +22,8 @@ struct App {
   Library *library;
   Audio *audio;
 
+  SettingsDialog *settings_dialog;
+  LyrollSettings settings;
   char *open_song_id;
   char *db_error;
 };
@@ -228,6 +232,72 @@ static void on_editor_dirty(void *user_data) {
   }
 }
 
+/* ---- settings -------------------------------------------------------- */
+
+/* Push the stored settings into every pane. Safe before a song is open: the
+ * editor remembers the values for the next one. */
+static void apply_settings(App *self) {
+  editor_apply_settings(self->editor, &self->settings);
+}
+
+static void close_settings_dialog(App *self) {
+  if (self->settings_dialog == NULL) {
+    return;
+  }
+  GtkWidget *dialog = settings_dialog_widget(self->settings_dialog);
+  if (dialog != NULL) {
+    gtk_window_close(GTK_WINDOW(dialog));
+  }
+}
+
+static void on_settings_apply(void *user_data, const LyrollSettings *values) {
+  App *self = user_data;
+
+  const LyrollSettings previous = self->settings;
+  self->settings = *values;
+  apply_settings(self);
+  if (!db_save_settings(self->db, &self->settings)) {
+    /* Put the panes back the way they were so what the user sees matches
+     * what is stored. The page stays open and says why. */
+    self->settings = previous;
+    apply_settings(self);
+    settings_dialog_set_error(self->settings_dialog,
+                              "The settings could not be saved.");
+    return;
+  }
+  close_settings_dialog(self);
+}
+
+static void on_settings_requested(App *self) {
+  if (self->settings_dialog != NULL) {
+    settings_dialog_set_values(self->settings_dialog, &self->settings);
+    settings_dialog_present(self->settings_dialog);
+    return;
+  }
+  self->settings_dialog =
+      settings_dialog_new(GTK_WINDOW(self->window), &self->settings);
+  settings_dialog_set_apply_callback(self->settings_dialog, on_settings_apply,
+                                     self);
+  settings_dialog_present(self->settings_dialog);
+}
+
+static void load_settings(App *self) {
+  self->settings = settings_defaults();
+  if (self->db == NULL) {
+    return;
+  }
+  LyrollSettings stored;
+  if (!db_load_settings(self->db, &stored)) {
+    return;
+  }
+  /* db_load_settings clamps; write back when the file disagreed so the
+   * repaired values are what the next start reads. */
+  if (settings_clamp(&stored)) {
+    (void)db_save_settings(self->db, &stored);
+  }
+  self->settings = stored;
+}
+
 /* ---- window ---------------------------------------------------------- */
 
 static gboolean on_window_key_pressed(GtkEventControllerKey *controller,
@@ -266,6 +336,7 @@ static void add_actions(App *self) {
       {"remove", "<primary><shift>Delete"},
       {"clear-letters", "<primary><shift>BackSpace"},
       {"toggle-granularity", "<primary>g"},
+      {"settings", "<primary>comma"},
       {"toggle-view-mode", "F11"},
       {NULL, NULL},
   };
@@ -363,6 +434,13 @@ static void on_toggle_granularity_action(GSimpleAction *action, GVariant *param,
   editor_toggle_granularity(((App *)user_data)->editor);
 }
 
+static void on_settings_action(GSimpleAction *action, GVariant *param,
+                               gpointer user_data) {
+  (void)action;
+  (void)param;
+  on_settings_requested(user_data);
+}
+
 static void on_toggle_view_mode_action(GSimpleAction *action, GVariant *param,
                                        gpointer user_data) {
   (void)action;
@@ -386,6 +464,7 @@ static void install_window_actions(App *self) {
       {.name = "clear-letters", .activate = on_clear_letters_action},
       {.name = "toggle-granularity",
        .activate = on_toggle_granularity_action},
+      {.name = "settings", .activate = on_settings_action},
       {.name = "toggle-view-mode", .activate = on_toggle_view_mode_action},
   };
   /* Actions belong to the window so they only fire while it has focus. */
@@ -432,6 +511,18 @@ App *app_new(GtkApplication *gtk_app) {
   self->window = gtk_application_window_new(gtk_app);
   gtk_window_set_title(GTK_WINDOW(self->window), "Lyroll");
   gtk_window_set_default_size(GTK_WINDOW(self->window), 1080, 640);
+
+  /* The settings button lives in the title bar so it is reachable with no
+   * song open, which is exactly when the defaults matter. */
+  GtkWidget *header = gtk_header_bar_new();
+  GtkWidget *settings_button =
+      gtk_button_new_from_icon_name("preferences-system-symbolic");
+  gtk_widget_set_tooltip_text(settings_button, "Settings (Ctrl+,)");
+  gtk_widget_add_css_class(settings_button, "flat");
+  g_signal_connect_swapped(settings_button, "clicked",
+                           G_CALLBACK(on_settings_requested), self);
+  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), settings_button);
+  gtk_window_set_titlebar(GTK_WINDOW(self->window), header);
   gtk_window_set_child(GTK_WINDOW(self->window), self->split);
   g_signal_connect(self->window, "close-request",
                    G_CALLBACK(on_close_requested), self);
@@ -443,6 +534,11 @@ App *app_new(GtkApplication *gtk_app) {
 
   install_window_actions(self);
   add_actions(self);
+
+  /* After every pane exists so the first frame already uses the saved
+   * values. */
+  load_settings(self);
+  apply_settings(self);
 
   if (self->db_error != NULL) {
     song_list_set_placeholder(self->song_list, self->db_error);
@@ -464,6 +560,10 @@ void app_free(App *self) {
   }
   if (editor_has_song(self->editor)) {
     (void)editor_save(self->editor);
+  }
+  if (self->settings_dialog != NULL) {
+    settings_dialog_free(self->settings_dialog);
+    self->settings_dialog = NULL;
   }
   editor_free(self->editor);
   song_list_free(self->song_list);

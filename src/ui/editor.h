@@ -7,6 +7,7 @@
 #include "db/db.h"
 #include "library/library.h"
 #include "render/lyric_view.h"
+#include "settings/settings.h"
 #include "timing/timing.h"
 
 /* The editor for one song: transport controls, type-mode capture and a
@@ -72,6 +73,13 @@ bool editor_is_playing(const Editor *editor);
 
 /* Lyric stage and scrubber, exposed for integration tests. */
 GtkWidget *editor_lyric_area(Editor *editor);
+
+/* Apply user settings: the timing offset re-times the letters already
+ * captured, the font size and line count re-layout the stage. */
+void editor_apply_settings(Editor *editor, const LyrollSettings *settings);
+
+/* Point size the lyric stage is using. */
+double editor_font_size(const Editor *editor);
 GtkWidget *editor_position_scale(Editor *editor);
 
 /* Refresh the status labels from the current audio + buffer state. Called by

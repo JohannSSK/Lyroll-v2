@@ -3,6 +3,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "settings/settings.h"
 #include "ui/lyric_render.h"
 /* Playback rates offered by the UI. Down to 0.25x so there is room to type
  * along, up to 2x so a long song can be skimmed while checking that letters
@@ -20,7 +21,6 @@ static const unsigned RATE_COUNT = G_N_ELEMENTS(RATES);
 
 /* Coalesce scrubber motion into one flushing seek after the user pauses. */
 #define SCALE_SEEK_DELAY_MS 100
-#define EDITOR_FONT_SIZE 22.0
 #define VIEW_FONT_SIZE 48.0
 #define VIEW_MAX_LINES 6
 
@@ -51,6 +51,9 @@ struct Editor {
 
   LyricBuffer buffer;
   TimingParams timing;
+  double font_size;  /* as chosen in Settings */
+  size_t max_lines;  /* as chosen in Settings */
+  double default_rate; /* rate every song starts at */
   char *song_id;
   char *song_title;
   LyrollTimeMs duration_ms;
@@ -71,6 +74,8 @@ struct Editor {
   EditorDirtyFn dirty_fn;
   void *dirty_data;
 };
+
+static void editor_update_render_params(Editor *self);
 
 /* ---- helpers --------------------------------------------------------- */
 
@@ -290,6 +295,43 @@ void editor_type_codepoint(Editor *self, uint32_t codepoint) {
   editor_sync_status(self);
 }
 
+void editor_apply_settings(Editor *self, const LyrollSettings *settings) {
+  g_return_if_fail(self != NULL && settings != NULL);
+
+  LyrollSettings s = *settings;
+  (void)settings_clamp(&s);
+
+  /* The offset is the only setting that changes existing letters: recompute
+   * from raw_time_ms so repeated retuning never drifts. */
+  if (self->timing.offset_ms != s.timing_offset_ms) {
+    self->timing.offset_ms = s.timing_offset_ms;
+    (void)timing_apply(&self->buffer, &self->timing);
+    if (self->song_id != NULL) {
+      push_render_buffer(self);
+      mark_dirty(self);
+    }
+  }
+
+  if (self->font_size != s.editor_font_size) {
+    self->font_size = s.editor_font_size;
+    lyric_render_set_font_size(
+        self->render, self->view_mode ? VIEW_FONT_SIZE : self->font_size);
+  }
+  if (self->max_lines != s.lyric_max_lines) {
+    self->max_lines = s.lyric_max_lines;
+    editor_update_render_params(self);
+  }
+
+  /* The rate takes effect on the next song; changing it mid-take would jar
+   * playback without moving any letter. */
+  self->default_rate = s.default_rate;
+}
+
+double editor_font_size(const Editor *self) {
+  g_return_val_if_fail(self != NULL, SETTINGS_DEFAULT_EDITOR_FONT);
+  return self->font_size;
+}
+
 LyrollGranularity editor_granularity(const Editor *self) {
   g_return_val_if_fail(self != NULL, LYROLL_GRANULARITY_LETTER);
   return self->granularity;
@@ -297,7 +339,7 @@ LyrollGranularity editor_granularity(const Editor *self) {
 
 static void editor_update_render_params(Editor *self) {
   LyricViewParams params = lyric_view_default_params();
-  params.max_lines = self->view_mode ? VIEW_MAX_LINES : params.max_lines;
+  params.max_lines = self->view_mode ? VIEW_MAX_LINES : self->max_lines;
   params.granularity = self->granularity;
   params.reveal_only = self->view_mode &&
                        self->granularity == LYROLL_GRANULARITY_LETTER;
@@ -328,8 +370,8 @@ void editor_set_view_mode(Editor *self, bool view_mode) {
   gtk_widget_set_visible(self->footer, !view_mode);
   gtk_widget_set_margin_start(self->stage, view_mode ? 0 : 12);
   gtk_widget_set_margin_end(self->stage, view_mode ? 0 : 12);
-  lyric_render_set_font_size(self->render,
-                             view_mode ? VIEW_FONT_SIZE : EDITOR_FONT_SIZE);
+  lyric_render_set_font_size(
+      self->render, view_mode ? VIEW_FONT_SIZE : self->font_size);
   lyric_render_set_empty_text(
       self->render,
       view_mode ? "No timed lyrics yet."
@@ -614,7 +656,13 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
   lb_init(&self->buffer);
   self->render = lyric_render_new();
   self->lyric_area = lyric_render_widget(self->render);
-  lyric_render_set_font_size(self->render, EDITOR_FONT_SIZE);
+  self->font_size = SETTINGS_DEFAULT_EDITOR_FONT;
+  self->max_lines = SETTINGS_DEFAULT_EDITOR_LINES;
+  self->default_rate = SETTINGS_DEFAULT_RATE;
+  lyric_render_set_font_size(self->render, self->font_size);
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = self->max_lines;
+  lyric_render_set_params(self->render, &params);
   gtk_widget_set_hexpand(self->lyric_area, TRUE);
   gtk_widget_set_vexpand(self->lyric_area, TRUE);
 
@@ -833,6 +881,9 @@ bool editor_open_song(Editor *self, const SongRecord *song) {
     audio_set_tick(self->audio, TICK_MS, on_tick, self);
     self->ticking = true;
   }
+  /* Not whatever the previous song was scrubbed to. */
+  editor_set_rate(self, self->default_rate);
+
   editor_sync_status(self);
   gtk_widget_grab_focus(self->lyric_area);
   return true;

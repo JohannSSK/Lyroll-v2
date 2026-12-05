@@ -39,6 +39,14 @@ render_lib = static_library(
   link_with: core,
 )
 
+# Settings: user-visible values, defaults and bounds. Stdlib only.
+settings_lib = static_library(
+  'lyroll_settings',
+  'src/settings/settings.c',
+  include_directories: inc,
+  dependencies: [libm],
+)
+
 # Timing: raw -> corrected. Pure math, depends only on core.
 timing = static_library(
   'lyroll_timing',
@@ -53,7 +61,7 @@ db_lib = static_library(
   'src/db/db.c',
   include_directories: inc,
   dependencies: [glib, sqlite],
-  link_with: core,
+  link_with: [core, settings_lib],
 )
 
 # Library/import: GLib/GIO + db, no UI.
@@ -80,11 +88,13 @@ ui_lib = static_library(
     'src/ui/app.c',
     'src/ui/editor.c',
     'src/ui/lyric_render.c',
+    'src/ui/settings_dialog.c',
     'src/ui/song_list.c',
   ],
   include_directories: inc,
   dependencies: [gtk, glib, libm],
-  link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib],
+  link_with: [core, render_lib, timing, settings_lib, db_lib, library_lib,
+              audio_lib],
 )
 
 executable(
@@ -92,7 +102,8 @@ executable(
   'src/main.c',
   include_directories: inc,
   dependencies: [gtk, glib],
-  link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib, ui_lib],
+  link_with: [core, render_lib, timing, settings_lib, db_lib, library_lib,
+              audio_lib, ui_lib],
 )
 
 # Developer tools (not installed, not tests).
@@ -143,16 +154,25 @@ if get_option('tests')
     'tests/test_db.c',
     include_directories: inc,
     dependencies: [glib, sqlite],
-    link_with: [core, db_lib],
+    link_with: [core, settings_lib, db_lib],
   )
   test('db', test_db)
+
+  test_settings = executable(
+    'test_settings',
+    'tests/test_settings.c',
+    include_directories: inc,
+    dependencies: [glib, sqlite, libm],
+    link_with: [core, settings_lib, db_lib],
+  )
+  test('settings', test_settings)
 
   test_library = executable(
     'test_library',
     'tests/test_library.c',
     include_directories: inc,
     dependencies: [glib, gio],
-    link_with: [core, db_lib, library_lib],
+    link_with: [core, settings_lib, db_lib, library_lib],
   )
   test('library', test_library)
 
@@ -163,8 +183,8 @@ if get_option('tests')
     'tests/test_editor.c',
     include_directories: inc,
     dependencies: [gtk, glib, gio, gst, gst_pbutils, sqlite, libm],
-    link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib,
-                ui_lib],
+    link_with: [core, render_lib, timing, settings_lib, db_lib, library_lib,
+                audio_lib, ui_lib],
   )
   # The editor test builds GTK widgets but never shows a window; it accepts any
   # GDK backend, including headless Broadway. Exit code 77 means "no display",
