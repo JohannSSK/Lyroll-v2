@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/lyric_buffer.h"
+#include "settings/settings.h"
 #include "util/types.h"
 
 #include <stdbool.h>
@@ -9,7 +10,7 @@
 /* SQLite persistence: songs + letters. GLib and SQLite, no UI.
  * Schema is documented in docs/FORMAT.md. */
 
-#define DB_SCHEMA_VERSION 1
+#define DB_SCHEMA_VERSION 2
 
 typedef struct Db Db;
 
@@ -51,3 +52,11 @@ bool db_save_letters(Db *db, const char *song_id, const LyricBuffer *lb);
 
 /* Clears lb, then fills it. True with an empty buffer if there are none. */
 bool db_load_letters(Db *db, const char *song_id, LyricBuffer *lb);
+
+/* The one settings row, or the defaults when this is a first run. Values are
+ * clamped on the way out, so the caller always gets a usable config. */
+bool db_load_settings(Db *db, LyrollSettings *out);
+
+/* Replace the settings row, clamping first. Returns false on a failed write;
+ * the caller keeps what the user saw and reports the failure. */
+bool db_save_settings(Db *db, const LyrollSettings *settings);
