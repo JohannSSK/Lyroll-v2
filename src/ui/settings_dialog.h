@@ -42,6 +42,11 @@ void settings_dialog_reset_defaults(SettingsDialog *dialog);
  * built. Grows when sections are added, so a missing section is caught. */
 size_t settings_dialog_control_count(const SettingsDialog *dialog);
 
+/* How many choices the highlight drop-down offers. It must match
+ * SETTINGS_GRANULARITY_COUNT: a list built by hand once read past its end and
+ * crashed in g_strdup inside GTK. */
+size_t settings_dialog_granularity_count(const SettingsDialog *dialog);
+
 void settings_dialog_set_apply_callback(SettingsDialog *dialog,
                                         SettingsApplyFn fn, void *user_data);
 

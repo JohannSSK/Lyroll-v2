@@ -443,6 +443,33 @@ static void test_settings_dialog_values(void) {
 
 /* Reset puts the controls back to the defaults but must not change what is
  * stored until Apply; the page is the only thing that moves. */
+/* The highlight drop-down must offer exactly the choices the settings model
+ * defines, and its list must report that length. The page used to build the
+ * list with gtk_drop_down_new_from_strings(), which requires a NULL-terminated
+ * array; ours was not, so GTK read past the end and crashed inside g_strdup
+ * on some machines and not on others. A GtkStringList knows its own length,
+ * so the count below cannot over-read. */
+static void test_settings_dialog_granularity_choices(void) {
+  LyrollSettings in = settings_defaults();
+  SettingsDialog *dlg = settings_dialog_new(&in);
+  const size_t count = settings_dialog_granularity_count(dlg);
+  assert(count == SETTINGS_GRANULARITY_COUNT);
+  /* Every choice index the page accepts must be inside the list. */
+  for (int i = 0; i < SETTINGS_GRANULARITY_COUNT; i++) {
+    assert((size_t)i < count);
+  }
+
+  /* Both choices survive a round trip through the page. */
+  for (int i = 0; i < SETTINGS_GRANULARITY_COUNT; i++) {
+    const SettingsGranularityChoice choice = (SettingsGranularityChoice)i;
+    in.granularity = settings_granularity_from_choice(choice);
+    settings_dialog_set_values(dlg, &in);
+    const LyrollSettings out = settings_dialog_values(dlg);
+    assert(out.granularity == in.granularity);
+  }
+  settings_dialog_free(dlg);
+}
+
 static void test_settings_dialog_reset(void) {
   LyrollSettings in = settings_defaults();
   in.editor_font_size = 40.0;
@@ -867,6 +894,7 @@ int main(void) {
   test_rate_range();
   test_settings_dialog_values();
   test_settings_dialog_reset();
+  test_settings_dialog_granularity_choices();
   test_editor_applies_settings();
   test_coroll_take();
   test_coroll_play_returns_focus();
