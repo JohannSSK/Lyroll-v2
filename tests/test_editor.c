@@ -654,6 +654,64 @@ static void test_coroll_take(void) {
   g_free(dir);
 }
 
+/* Starting a take must put the keyboard back in the lyrics. Every way into
+ * CoRoll begins with a click outside the editor (the header button, the file
+ * chooser, the Play button) and the editor's key controller only covers the
+ * editor, so without this the keys are swallowed and the take sits at 0 of 57
+ * forever. Reported as "I can't actually press though". */
+static void test_coroll_play_returns_focus(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-focus-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  char *lrc_path = g_build_filename(dir, "take.lrc", NULL);
+  FILE *f = fopen(lrc_path, "wb");
+  assert(f != NULL);
+  fputs("[00:00.50]hold the line\n", f);
+  assert(fclose(f) == 0);
+
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  assert(editor_open_song(ed, &song));
+  assert(editor_coroll_load(ed, lrc_path));
+
+  /* A window is needed for focus to live anywhere at all. */
+  GtkWidget *win = gtk_window_new();
+  gtk_window_set_child(GTK_WINDOW(win), editor_widget(ed));
+  GtkWidget *bystander = gtk_button_new_with_label("Play");
+  /* Put focus where clicking a toolbar button leaves it. */
+  gtk_widget_grab_focus(bystander);
+
+  /* Playing must hand the keyboard back to the lyrics. */
+  editor_toggle_play(ed);
+  GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(win));
+  assert(focus != NULL);
+  assert(focus == editor_lyric_area(ed));
+
+  editor_coroll_exit(ed);
+  gtk_window_destroy(GTK_WINDOW(win));
+  editor_free(ed);
+  library_free(lib);
+  db_close(db);
+  g_remove(lrc_path);
+  g_remove(db_path);
+  g_rmdir(dir);
+  g_free(lrc_path);
+  g_free(db_path);
+  g_free(dir);
+}
+
 int main(void) {
   ensure_display();
   test_headless_cycle();
@@ -662,6 +720,7 @@ int main(void) {
   test_settings_dialog_values();
   test_editor_applies_settings();
   test_coroll_take();
+  test_coroll_play_returns_focus();
   printf("ok\n");
   return 0;
 }

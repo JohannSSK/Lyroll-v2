@@ -218,15 +218,27 @@ static void on_lrc_chosen(GObject *source, GAsyncResult *result,
     ok = editor_coroll_load(self->editor, path);
   }
   g_free(path);
-  if (ok && self->coroll_badge != NULL) {
-    gtk_widget_set_visible(self->coroll_badge, TRUE);
+  if (ok) {
+    if (self->coroll_badge != NULL) {
+      gtk_widget_set_visible(self->coroll_badge, TRUE);
+    }
+    /* The file chooser had focus and closing it leaves focus nowhere useful;
+     * a take that starts without keys reaching the editor is useless. */
+    editor_focus_text(self->editor);
   }
 
   if (!ok) {
-    GtkAlertDialog *alert = gtk_alert_dialog_new(
-        "That file could not be used as the lyrics for this song.");
+    /* Say why: a chooser that returns a path the sandbox cannot read is the
+     * difference between "this file is bad" and "this file is unreachable". */
+    const char *why = editor_last_error(self->editor);
+    char *msg = (why != NULL && why[0] != '\0')
+                    ? g_strdup(why)
+                    : g_strdup("That file could not be used as the lyrics for "
+                               "this song.");
+    GtkAlertDialog *alert = gtk_alert_dialog_new("%s", msg);
     gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
     g_object_unref(alert);
+    g_free(msg);
   }
   coroll_import_free(imp);
 }
@@ -305,6 +317,7 @@ static void on_coroll_restart_requested(App *self) {
     return;
   }
   editor_coroll_restart(self->editor);
+  editor_focus_text(self->editor);
 }
 
 static void on_coroll_exit_requested(App *self) {
