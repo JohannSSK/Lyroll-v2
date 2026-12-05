@@ -306,6 +306,109 @@ static void test_coroll_with_reveal_only(void) {
   lb_free(&lb);
 }
 
+/* The caret across a line break. This is the arithmetic the renderer uses to
+ * decide which line the caret is on, and it used to skip the newline: after
+ * pressing Enter the caret stayed on the finished line, so the user could not
+ * see where they were. */
+static void test_caret_crosses_line_break(void) {
+  LyricBuffer lb;
+  build(&lb, "abc\ndef\nghi");
+  lb.coroll = true;
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = 3;
+  LyricView view;
+  const size_t kCharsPerLine = 3;
+  const size_t kLineStride = 4; /* three characters and the newline */
+
+  /* While typing line 1, the caret is on line 1. */
+  for (size_t typed = 0; typed <= kCharsPerLine; typed++) {
+    assert(lyric_view_build(&lb, utf8, 0, &params, &view));
+    const LyricCaretLine l0 = lyric_view_caret_line(&view, 0, typed, utf8);
+    assert(l0.on_this_line);
+    assert(l0.typed_on_line == typed);
+    assert(l0.ends_with_newline);
+    /* Line 2 has no caret yet. */
+    assert(!lyric_view_caret_line(&view, 1, typed, utf8).on_this_line);
+    lyric_view_clear(&view);
+  }
+
+  /* The Enter is typed: the cursor has crossed and the caret must move to the
+   * start of line 2. This is the case that was broken. */
+  {
+    const size_t typed = kLineStride;
+    assert(lyric_view_build(&lb, utf8, 0, &params, &view));
+    const LyricCaretLine l0 = lyric_view_caret_line(&view, 0, typed, utf8);
+    assert(!l0.on_this_line); /* the caret has left line 1 */
+    const LyricCaretLine l1 = lyric_view_caret_line(&view, 1, typed, utf8);
+    assert(l1.on_this_line);   /* and arrived at the start of line 2 */
+    assert(l1.typed_on_line == 0);
+    lyric_view_clear(&view);
+  }
+
+  /* Midway through line 2. */
+  {
+    const size_t typed = kLineStride + 2;
+    assert(lyric_view_build(&lb, utf8, 0, &params, &view));
+    assert(!lyric_view_caret_line(&view, 0, typed, utf8).on_this_line);
+    const LyricCaretLine l1 = lyric_view_caret_line(&view, 1, typed, utf8);
+    assert(l1.on_this_line);
+    assert(l1.typed_on_line == 2);
+    lyric_view_clear(&view);
+  }
+
+  /* Once scrolled, the caret must still land on the right line: earlier lines
+  are no longer visible, so their characters must still be counted. */
+  {
+    const size_t typed = 2 * kLineStride + 1; /* first char of line 3 */
+    params.max_lines = 1;
+    assert(lyric_view_build(&lb, utf8, 0, &params, &view));
+    assert(view.first_line == 2);
+    assert(view.first_char == 2 * kLineStride);
+    const LyricCaretLine visible =
+        lyric_view_caret_line(&view, 0, typed, utf8);
+    assert(visible.on_this_line);
+    assert(visible.typed_on_line == 1);
+    lyric_view_clear(&view);
+  }
+
+  free(utf8);
+  lb_free(&lb);
+}
+
+/* When earlier lines scroll off, the view must say how many characters came
+ * before the first visible one; the caret is counted from the start of the
+ * whole text. */
+static void test_coroll_first_char_when_scrolled(void) {
+  LyricBuffer lb;
+  build(&lb, "aaa\nbbb\nccc\nddd\neee");
+  lb.coroll = true;
+  for (size_t i = 0; i < 15; i++) {
+    lb.items[i].corrected_time_ms = 10;
+  }
+  for (size_t i = 15; i < lb.len; i++) {
+    lb.items[i].corrected_time_ms = INT64_MAX;
+  }
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = 2;
+  LyricView view;
+  assert(lyric_view_build(&lb, utf8, 100, &params, &view));
+  assert(lyric_view_line_of_char(&lb, view.revealed_chars) == 3);
+  assert(view.first_line == 2);
+  /* Two scrolled-off lines: 3 characters + 1 newline each. */
+  assert(view.first_char == 8);
+  lyric_view_clear(&view);
+
+  params.max_lines = 5;
+  assert(lyric_view_build(&lb, utf8, 100, &params, &view));
+  assert(view.first_char == 0);
+  lyric_view_clear(&view);
+
+  free(utf8);
+  lb_free(&lb);
+}
+
 int main(void) {
   test_bytes_for_chars();
   test_line_of_char();
@@ -316,6 +419,8 @@ int main(void) {
   test_scrolls_to_current_line();
   test_reveal_only_hides_future_lines();
   test_coroll_with_reveal_only();
+  test_caret_crosses_line_break();
+  test_coroll_first_char_when_scrolled();
   test_empty_buffer();
   test_utf8_lines();
   return 0;

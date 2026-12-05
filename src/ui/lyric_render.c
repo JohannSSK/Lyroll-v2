@@ -275,7 +275,9 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
    * arrive. */
   if (self->buffer.coroll) {
     const size_t typed = self->view.revealed_chars;
-    size_t chars_seen = 0;
+    /* Earlier lines may have scrolled away; the cursor is counted from the
+     * start of the whole text, so start from there. */
+    size_t chars_seen = self->view.first_char;
     for (size_t i = 0; i < self->view.line_count; i++) {
       const LyricSpan line = self->view.lines[i];
       const double line_w =
@@ -285,22 +287,23 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
       if (line_w < avail) {
         line_x = margin + (avail - line_w) * 0.5;
       }
-      const size_t line_chars = span_chars(self->utf8, line.start_byte,
-                                           line.end_byte);
-      size_t typed_here = 0;
-      if (typed > chars_seen) {
-        typed_here = typed - chars_seen;
-        if (typed_here > line_chars) {
-          typed_here = line_chars;
-        }
-      }
+      const size_t line_chars =
+          span_chars(self->utf8, line.start_byte, line.end_byte);
+      /* The '\n' that ends a line is a character of the take too, so the
+       * cursor moves past it; forgetting it here put the caret on the wrong
+       * line the moment Enter was pressed. Gathered with the same helper the
+       * test drives, so the tested arithmetic is the drawn one. */
+      const LyricCaretLine caret_line =
+          lyric_view_caret_line(&self->view, i, typed, self->utf8);
+      const bool has_newline = caret_line.ends_with_newline;
       draw_coroll_line(cr, layout, self->utf8, line.start_byte, line.end_byte,
-                       typed_here, line_x, y);
-      /* The caret sits on this line while the cursor is inside it. */
-      if (typed >= chars_seen && typed <= chars_seen + line_chars) {
+                       caret_line.typed_on_line, line_x, y);
+      /* The caret sits on this line while the cursor is inside it, including
+       * at the very end (where the next key is the Enter). */
+      if (caret_line.on_this_line) {
         size_t cut = line.start_byte;
         size_t seen = 0;
-        while (cut < line.end_byte && seen < (typed - chars_seen)) {
+        while (cut < line.end_byte && seen < caret_line.typed_on_line) {
           cut++;
           while (cut < line.end_byte &&
                  ((unsigned char)self->utf8[cut] & 0xC0) == 0x80) {
@@ -311,7 +314,7 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
         draw_caret(cr, layout, self->utf8, line.start_byte, line.end_byte, cut,
                    line_x, y);
       }
-      chars_seen += line_chars;
+      chars_seen += line_chars + (has_newline ? 1 : 0);
       y += line_h;
     }
     return;
