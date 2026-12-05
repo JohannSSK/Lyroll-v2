@@ -8,6 +8,7 @@ void lb_init(LyricBuffer *lb) {
   lb->items = NULL;
   lb->len = 0;
   lb->cap = 0;
+  lb->coroll = false;
 }
 
 void lb_free(LyricBuffer *lb) {

@@ -265,6 +265,47 @@ static void test_utf8_lines(void) {
   lb_free(&lb);
 }
 
+/* A CoRoll take viewed fullscreen: the text is not a prefix, so the view must
+ * still reveal only what has been performed and keep later lines out of the
+ * progressive view. This is the combination the fullscreen key path creates. */
+static void test_coroll_with_reveal_only(void) {
+  LyricBuffer lb;
+  build(&lb, "abc\ndef");
+  lb.coroll = true;
+  /* Line one performed early, line two performed late: out of time order is
+   * normal for a take and must not confuse the view. */
+  lb.items[0].corrected_time_ms = 100;
+  lb.items[1].corrected_time_ms = 900;
+  lb.items[2].corrected_time_ms = 950;
+  lb.items[3].corrected_time_ms = 200;
+  lb.items[4].corrected_time_ms = 500;
+  lb.items[5].corrected_time_ms = 600;
+  lb.items[6].corrected_time_ms = 700;
+  char *utf8 = lb_to_utf8(&lb);
+
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = 2;
+  params.reveal_only = true;
+  LyricView view;
+
+  /* At t=300 only "a" and "d" are due; the count is 2, not a prefix. */
+  assert(lyric_view_build(&lb, utf8, 300, &params, &view));
+  assert(view.reveal_only);
+  assert(!view.complete);
+  /* The highlighted character is the most recent one due, which is "d". */
+  assert(view.highlight_index == 3);
+  lyric_view_clear(&view);
+
+  /* Once everything is due the view reports completion even though the times
+   * were not in text order. */
+  assert(lyric_view_build(&lb, utf8, 10000, &params, &view));
+  assert(view.complete);
+  lyric_view_clear(&view);
+
+  free(utf8);
+  lb_free(&lb);
+}
+
 int main(void) {
   test_bytes_for_chars();
   test_line_of_char();
@@ -274,6 +315,7 @@ int main(void) {
   test_word_separators_are_not_highlighted();
   test_scrolls_to_current_line();
   test_reveal_only_hides_future_lines();
+  test_coroll_with_reveal_only();
   test_empty_buffer();
   test_utf8_lines();
   return 0;
