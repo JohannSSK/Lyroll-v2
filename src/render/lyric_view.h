@@ -41,6 +41,8 @@ typedef struct {
   size_t highlight_index;
   /* True once every stored character is revealed. */
   bool complete;
+  /* Future text is omitted from line parts in progressive view mode. */
+  bool reveal_only;
 } LyricView;
 
 /* Non-overlapping drawing pieces for a single line. If a word highlight
@@ -59,6 +61,8 @@ typedef struct {
   size_t max_lines;
   /* What the highlight covers. v1 authors and replays letters. */
   LyrollGranularity granularity;
+  /* Progressive mode hides pending text and lines after the current line. */
+  bool reveal_only;
 } LyricViewParams;
 
 LyricViewParams lyric_view_default_params(void);

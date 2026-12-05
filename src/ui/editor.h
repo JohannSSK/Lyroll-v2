@@ -9,8 +9,8 @@
 #include "render/lyric_view.h"
 #include "timing/timing.h"
 
-/* The authoring pane for one song: transport controls, the live lyric
- * renderer and the type-mode capture.
+/* The editor for one song: transport controls, type-mode capture and a
+ * fullscreen progressive lyric view.
  *
  * Ownership: the Editor borrows the Audio, Library and Db. It owns the
  * LyricBuffer it is editing and the timing parameters. The App decides when a
@@ -31,6 +31,10 @@ Editor *editor_new(Audio *audio, Library *library, Db *db);
 void editor_free(Editor *editor);
 
 GtkWidget *editor_widget(Editor *editor);
+
+/* Show only the enlarged lyric stage in progressive fullscreen view mode. */
+void editor_set_view_mode(Editor *editor, bool view_mode);
+bool editor_is_view_mode(const Editor *editor);
 
 void editor_set_dirty_callback(Editor *editor, EditorDirtyFn fn,
                                void *user_data);

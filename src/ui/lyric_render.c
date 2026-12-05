@@ -142,8 +142,8 @@ static void draw_line(cairo_t *cr, PangoLayout *layout, const char *text,
                           parts.after.end_byte);
   }
 
-  show_text(cr, layout, text, parts.pending.start_byte, parts.pending.end_byte,
-            PALETTE.pending, cursor, y);
+  show_text(cr, layout, text, parts.pending.start_byte,
+            parts.pending.end_byte, PALETTE.pending, cursor, y);
 }
 
 static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,

@@ -187,6 +187,15 @@ static void test_headless_cycle(void) {
   assert(editor_send_key(ed, GDK_KEY_BackSpace, 0));
   assert(editor_buffer(ed)->len == 0);
 
+  /* Fullscreen view mode is read-only: keys no longer author lyrics. */
+  assert(!editor_is_view_mode(ed));
+  editor_set_view_mode(ed, true);
+  assert(editor_is_view_mode(ed));
+  assert(!editor_send_key(ed, GDK_KEY_x, 0));
+  assert(editor_buffer(ed)->len == 0);
+  editor_set_view_mode(ed, false);
+  assert(!editor_is_view_mode(ed));
+
   /* Author at 0.25x, the slow pass the docs describe. */
   editor_set_rate(ed, 0.25);
   assert(editor_rate(ed) == 0.25);
