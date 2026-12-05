@@ -1,0 +1,241 @@
+#include "audio.h"
+
+#include <gst/gst.h>
+
+struct Audio {
+  GstElement *pipeline;
+  GstElement *src;
+  GstElement *decode;
+  GstElement *conv_in;
+  GstElement *stretch;
+  GstElement *conv_out;
+  GstElement *sink;
+  double rate;
+  bool playing;
+  bool eos;
+  char *error;
+};
+
+/* Create an element and add it to the pipeline (the bin owns it after). */
+static GstElement *make_element(GstElement *pipeline, const char *factory) {
+  GstElement *e = gst_element_factory_make(factory, NULL);
+  if (e == NULL) {
+    g_printerr("Missing GStreamer element: %s\n", factory);
+    return NULL;
+  }
+  gst_bin_add(GST_BIN(pipeline), e);
+  return e;
+}
+
+/* decodebin creates its source pad only once it knows the stream type, so
+ * it cannot be linked statically. Link the first audio pad we see. */
+static void on_pad_added(GstElement *decode, GstPad *pad, gpointer user_data) {
+  (void)decode;
+  Audio *a = user_data;
+
+  GstPad *sinkpad = gst_element_get_static_pad(a->conv_in, "sink");
+  if (sinkpad == NULL) {
+    return;
+  }
+  if (gst_pad_is_linked(sinkpad)) {
+    gst_object_unref(sinkpad);
+    return;
+  }
+
+  GstCaps *caps = gst_pad_get_current_caps(pad);
+  if (caps == NULL) {
+    caps = gst_pad_query_caps(pad, NULL);
+  }
+  if (caps != NULL && gst_caps_get_size(caps) > 0) {
+    const char *name = gst_structure_get_name(gst_caps_get_structure(caps, 0));
+    if (g_str_has_prefix(name, "audio/")) {
+      if (GST_PAD_LINK_FAILED(gst_pad_link(pad, sinkpad))) {
+        g_printerr("Failed to link decodebin to audioconvert\n");
+      }
+    }
+  }
+  if (caps != NULL) {
+    gst_caps_unref(caps);
+  }
+  gst_object_unref(sinkpad);
+}
+
+Audio *audio_new(void) {
+  gst_init(NULL, NULL);
+
+  Audio *a = g_new0(Audio, 1);
+  a->rate = 1.0;
+  a->pipeline = gst_pipeline_new("lyroll");
+
+  a->src = make_element(a->pipeline, "filesrc");
+  a->decode = make_element(a->pipeline, "decodebin");
+  a->conv_in = make_element(a->pipeline, "audioconvert");
+  a->stretch = make_element(a->pipeline, "scaletempo");
+  a->conv_out = make_element(a->pipeline, "audioconvert");
+  a->sink = make_element(a->pipeline, "autoaudiosink");
+
+  if (!a->src || !a->decode || !a->conv_in || !a->stretch || !a->conv_out ||
+      !a->sink) {
+    audio_free(a);
+    return NULL;
+  }
+
+  if (!gst_element_link(a->src, a->decode) ||
+      !gst_element_link_many(a->conv_in, a->stretch, a->conv_out, a->sink,
+                             NULL)) {
+    g_printerr("Failed to link static part of the pipeline\n");
+    audio_free(a);
+    return NULL;
+  }
+
+  g_signal_connect(a->decode, "pad-added", G_CALLBACK(on_pad_added), a);
+  return a;
+}
+
+void audio_free(Audio *a) {
+  if (a == NULL) {
+    return;
+  }
+  if (a->pipeline != NULL) {
+    gst_element_set_state(a->pipeline, GST_STATE_NULL);
+    gst_object_unref(a->pipeline); /* also frees the elements it owns */
+  }
+  g_free(a->error);
+  g_free(a);
+}
+
+bool audio_open(Audio *a, const char *path) {
+  g_return_val_if_fail(a != NULL && path != NULL, false);
+
+  if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+    g_printerr("File not found: %s\n", path);
+    return false;
+  }
+
+  gst_element_set_state(a->pipeline, GST_STATE_NULL);
+  g_object_set(a->src, "location", path, NULL);
+  a->rate = 1.0;
+  a->eos = false;
+  a->playing = false;
+
+  if (gst_element_set_state(a->pipeline, GST_STATE_PAUSED) ==
+      GST_STATE_CHANGE_FAILURE) {
+    audio_poll(a);
+    return false;
+  }
+
+  /* Wait for preroll, otherwise an early seek is rejected. */
+  GstState state = GST_STATE_NULL;
+  GstStateChangeReturn r =
+      gst_element_get_state(a->pipeline, &state, NULL, 5 * GST_SECOND);
+  if (r != GST_STATE_CHANGE_SUCCESS) {
+    audio_poll(a);
+    g_printerr("Pipeline did not preroll (is an MP3 decoder installed?)\n");
+    return false;
+  }
+  return true;
+}
+
+bool audio_play(Audio *a) {
+  g_return_val_if_fail(a != NULL, false);
+  if (gst_element_set_state(a->pipeline, GST_STATE_PLAYING) ==
+      GST_STATE_CHANGE_FAILURE) {
+    return false;
+  }
+  a->playing = true;
+  return true;
+}
+
+bool audio_pause(Audio *a) {
+  g_return_val_if_fail(a != NULL, false);
+  if (gst_element_set_state(a->pipeline, GST_STATE_PAUSED) ==
+      GST_STATE_CHANGE_FAILURE) {
+    return false;
+  }
+  a->playing = false;
+  return true;
+}
+
+bool audio_is_playing(const Audio *a) {
+  g_return_val_if_fail(a != NULL, false);
+  return a->playing;
+}
+
+bool audio_set_rate(Audio *a, double rate) {
+  g_return_val_if_fail(a != NULL && rate > 0.0, false);
+
+  gint64 pos = 0;
+  if (!gst_element_query_position(a->pipeline, GST_FORMAT_TIME, &pos)) {
+    pos = 0;
+  }
+
+  gboolean ok = gst_element_seek(
+      a->pipeline, rate, GST_FORMAT_TIME,
+      (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE),
+      GST_SEEK_TYPE_SET, pos, GST_SEEK_TYPE_NONE, -1);
+  if (ok) {
+    a->rate = rate;
+    a->eos = false;
+  } else {
+    g_printerr("Seek with rate %.2f was rejected\n", rate);
+  }
+  return ok;
+}
+
+double audio_get_rate(const Audio *a) {
+  g_return_val_if_fail(a != NULL, 1.0);
+  return a->rate;
+}
+
+int64_t audio_position_ms(Audio *a) {
+  g_return_val_if_fail(a != NULL, -1);
+  gint64 pos = 0;
+  if (!gst_element_query_position(a->pipeline, GST_FORMAT_TIME, &pos)) {
+    return -1;
+  }
+  return pos / GST_MSECOND;
+}
+
+void audio_poll(Audio *a) {
+  g_return_if_fail(a != NULL);
+
+  GstBus *bus = gst_element_get_bus(a->pipeline);
+  GstMessage *msg;
+  while ((msg = gst_bus_pop_filtered(
+              bus, (GstMessageType)(GST_MESSAGE_ERROR | GST_MESSAGE_EOS))) !=
+         NULL) {
+    switch (GST_MESSAGE_TYPE(msg)) {
+    case GST_MESSAGE_ERROR: {
+      GError *err = NULL;
+      gchar *debug = NULL;
+      gst_message_parse_error(msg, &err, &debug);
+      g_printerr("GStreamer error: %s\n  (%s)\n", err->message,
+                 debug != NULL ? debug : "no debug info");
+      g_free(a->error);
+      a->error = g_strdup(err->message);
+      a->playing = false;
+      g_clear_error(&err);
+      g_free(debug);
+      break;
+    }
+    case GST_MESSAGE_EOS:
+      a->eos = true;
+      a->playing = false;
+      break;
+    default:
+      break;
+    }
+    gst_message_unref(msg);
+  }
+  gst_object_unref(bus);
+}
+
+bool audio_at_eos(const Audio *a) {
+  g_return_val_if_fail(a != NULL, false);
+  return a->eos;
+}
+
+const char *audio_error(const Audio *a) {
+  g_return_val_if_fail(a != NULL, NULL);
+  return a->error;
+}
