@@ -86,7 +86,9 @@ typedef struct {
 #define SETTINGS_DEFAULT_EDITOR_FONT 22.0
 #define SETTINGS_DEFAULT_RATE 1.0
 #define SETTINGS_DEFAULT_VIEW_FONT 48.0
-#define SETTINGS_DEFAULT_VIEW_LINES 6
+/* One line: fullscreen is a writing view, so the line being written is the
+ * whole picture. The setting is there for anyone who wants more. */
+#define SETTINGS_DEFAULT_VIEW_LINES 1
 #define SETTINGS_DEFAULT_SIDEBAR 300
 #define SETTINGS_DEFAULT_SEEK_MS 5000
 #define SETTINGS_DEFAULT_AUTOSAVE_S 5

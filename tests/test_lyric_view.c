@@ -462,6 +462,35 @@ static void test_block_shares_left_edge(void) {
 }
 
 
+static void test_one_line_shows_only_current(void) {
+  LyricBuffer lb;
+  build(&lb, "abc\ndef\nghi");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = 1;
+  LyricView view;
+
+  /* Progressive fullscreen: typed through the second line, only that line. */
+  params.reveal_only = true;
+  assert(lyric_view_build(&lb, utf8, 450, &params, &view));
+  assert(view.line_count == 1);
+  assert(view.first_line == 1);
+  assert(view.lines[0].start_byte == 4 && view.lines[0].end_byte == 7);
+  lyric_view_clear(&view);
+
+  /* Word mode in fullscreen (no reveal_only): still one line. */
+  params.reveal_only = false;
+  assert(lyric_view_build(&lb, utf8, 450, &params, &view));
+  assert(view.line_count == 1);
+  assert(view.first_line == 1);
+  assert(view.lines[0].start_byte == 4 && view.lines[0].end_byte == 7);
+  lyric_view_clear(&view);
+
+  free(utf8);
+  lb_free(&lb);
+}
+
 int main(void) {
   test_bytes_for_chars();
   test_line_of_char();
@@ -476,6 +505,7 @@ int main(void) {
   test_caret_crosses_line_break();
   test_coroll_first_char_when_scrolled();
   test_block_shares_left_edge();
+  test_one_line_shows_only_current();
   test_empty_buffer();
   test_utf8_lines();
   return 0;
