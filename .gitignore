@@ -1,0 +1,17 @@
+# build output
+/build/
+/build-*/
+/.cache/
+/compile_commands.json
+
+# local data and media (never commit audio)
+*.mp3
+*.db
+*.db-wal
+*.db-shm
+/assets/
+
+# editors
+.vscode/
+.idea/
+*.swp

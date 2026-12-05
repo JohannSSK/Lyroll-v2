@@ -1,0 +1,160 @@
+#include "library/library.h"
+
+#include <gio/gio.h>
+#include <glib/gstdio.h>
+#include <string.h>
+
+#define ASSET_FILE_NAME "song.mp3"
+
+struct Library {
+  Db *db;
+  char *root;
+};
+
+Library *library_open(Db *db, const char *assets_root) {
+  g_return_val_if_fail(db != NULL, NULL);
+  Library *lib = g_new0(Library, 1);
+  lib->db = db;
+  lib->root =
+      (assets_root != NULL)
+          ? g_strdup(assets_root)
+          : g_build_filename(g_get_user_data_dir(), "lyroll", "assets", NULL);
+  if (g_mkdir_with_parents(lib->root, 0700) != 0) {
+    g_printerr("[library] cannot create %s\n", lib->root);
+    library_free(lib);
+    return NULL;
+  }
+  return lib;
+}
+
+void library_free(Library *lib) {
+  if (lib == NULL) {
+    return;
+  }
+  g_free(lib->root);
+  g_free(lib);
+}
+
+const char *library_assets_root(const Library *lib) {
+  g_return_val_if_fail(lib != NULL, NULL);
+  return lib->root;
+}
+
+/* "/a/b/TOOL - Sober.mp3" -> "TOOL - Sober" */
+static char *title_from_path(const char *path) {
+  char *base = g_path_get_basename(path);
+  char *dot = strrchr(base, '.');
+  if (dot != NULL && dot != base) {
+    *dot = '\0';
+  }
+  return base;
+}
+
+static void remove_asset_dir(const char *dir) {
+  char *file = g_build_filename(dir, ASSET_FILE_NAME, NULL);
+  g_remove(file);
+  g_free(file);
+  g_rmdir(dir);
+}
+
+char *library_import(Library *lib, const char *src_path, GError **error) {
+  g_return_val_if_fail(lib != NULL && src_path != NULL, NULL);
+
+  if (!g_file_test(src_path, G_FILE_TEST_IS_REGULAR)) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "File not found: %s",
+                src_path);
+    return NULL;
+  }
+
+  char *id = g_uuid_string_random();
+  char *dir = g_build_filename(lib->root, id, NULL);
+  char *dest = g_build_filename(dir, ASSET_FILE_NAME, NULL);
+
+  if (g_mkdir_with_parents(dir, 0700) != 0) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                "Cannot create asset directory %s", dir);
+    goto fail;
+  }
+
+  GFile *src = g_file_new_for_path(src_path);
+  GFile *dst = g_file_new_for_path(dest);
+  const gboolean copied =
+      g_file_copy(src, dst, G_FILE_COPY_NONE, NULL, NULL, NULL, error);
+  g_object_unref(src);
+  g_object_unref(dst);
+  if (!copied) {
+    goto fail;
+  }
+
+  char *abs_src = g_canonicalize_filename(src_path, NULL);
+  SongRecord rec = {
+      .id = id,
+      .title = title_from_path(src_path),
+      .asset_path = g_build_filename(id, ASSET_FILE_NAME, NULL),
+      .original_path = abs_src,
+      .duration_ms = 0,
+      .created_at = g_get_real_time() / G_USEC_PER_SEC,
+  };
+  const bool recorded = db_insert_song(lib->db, &rec);
+  g_free(rec.title);
+  g_free(rec.asset_path);
+  g_free(abs_src);
+  if (!recorded) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                "Could not record the song in the database");
+    goto fail;
+  }
+
+  g_free(dest);
+  g_free(dir);
+  return id; /* ownership passes to the caller */
+
+fail:
+  remove_asset_dir(dir);
+  g_free(dest);
+  g_free(dir);
+  g_free(id);
+  return NULL;
+}
+
+char *library_song_path(Library *lib, const char *song_id, GError **error) {
+  g_return_val_if_fail(lib != NULL && song_id != NULL, NULL);
+  SongRecord rec = {0};
+  const DbStatus st = db_get_song(lib->db, song_id, &rec);
+  if (st != DB_OK) {
+    g_set_error(error, G_IO_ERROR,
+                st == DB_NOT_FOUND ? G_IO_ERROR_NOT_FOUND : G_IO_ERROR_FAILED,
+                st == DB_NOT_FOUND ? "Unknown song %s"
+                                   : "Database error reading song %s",
+                song_id);
+    return NULL;
+  }
+  char *path = g_build_filename(lib->root, rec.asset_path, NULL);
+  song_record_clear(&rec);
+  if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                "Audio file is missing: %s", path);
+    g_free(path);
+    return NULL;
+  }
+  return path;
+}
+
+bool library_remove(Library *lib, const char *song_id, GError **error) {
+  g_return_val_if_fail(lib != NULL && song_id != NULL, false);
+  const DbStatus st = db_delete_song(lib->db, song_id);
+  if (st == DB_ERROR) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                "Database error removing song %s", song_id);
+    return false;
+  }
+  char *dir = g_build_filename(lib->root, song_id, NULL);
+  remove_asset_dir(dir);
+  g_free(dir);
+  if (st == DB_NOT_FOUND) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Unknown song %s",
+                song_id);
+    return false;
+  }
+  return true;
+}

@@ -1,6 +1,7 @@
 #include "audio.h"
 
 #include <gst/gst.h>
+#include <glib.h>
 
 struct Audio {
   GstElement *pipeline;
@@ -11,6 +12,10 @@ struct Audio {
   GstElement *conv_out;
   GstElement *sink;
   double rate;
+  LyrollTimeMs last_ms; /* last valid song time, or the last seek target */
+  guint tick_id;
+  AudioTickFn tick_fn;
+  void *tick_data;
   bool playing;
   bool eos;
   char *error;
@@ -96,6 +101,7 @@ void audio_free(Audio *a) {
   if (a == NULL) {
     return;
   }
+  audio_set_tick(a, 0, NULL, NULL);
   if (a->pipeline != NULL) {
     gst_element_set_state(a->pipeline, GST_STATE_NULL);
     gst_object_unref(a->pipeline); /* also frees the elements it owns */
@@ -115,6 +121,7 @@ bool audio_open(Audio *a, const char *path) {
   gst_element_set_state(a->pipeline, GST_STATE_NULL);
   g_object_set(a->src, "location", path, NULL);
   a->rate = 1.0;
+  a->last_ms = 0;
   a->eos = false;
   a->playing = false;
 
@@ -165,8 +172,10 @@ bool audio_set_rate(Audio *a, double rate) {
   g_return_val_if_fail(a != NULL && rate > 0.0, false);
 
   gint64 pos = 0;
-  if (!gst_element_query_position(a->pipeline, GST_FORMAT_TIME, &pos)) {
-    pos = 0;
+  if (gst_element_query_position(a->pipeline, GST_FORMAT_TIME, &pos)) {
+    a->last_ms = pos / GST_MSECOND;
+  } else {
+    pos = a->last_ms * GST_MSECOND; /* right after a seek: use its target */
   }
 
   gboolean ok = gst_element_seek(
@@ -187,13 +196,70 @@ double audio_get_rate(const Audio *a) {
   return a->rate;
 }
 
-int64_t audio_position_ms(Audio *a) {
-  g_return_val_if_fail(a != NULL, -1);
+bool audio_seek_ms(Audio *a, LyrollTimeMs ms) {
+  g_return_val_if_fail(a != NULL, false);
+  if (ms < 0) {
+    ms = 0;
+  }
+  gboolean ok = gst_element_seek(
+      a->pipeline, a->rate, GST_FORMAT_TIME,
+      (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE),
+      GST_SEEK_TYPE_SET, ms * GST_MSECOND, GST_SEEK_TYPE_NONE, -1);
+  if (ok) {
+    a->last_ms = ms; /* the position query reads -1 for ~200 ms after this */
+    a->eos = false;
+  } else {
+    g_printerr("Seek to %lld ms was rejected\n", (long long)ms);
+  }
+  return ok;
+}
+
+LyrollTimeMs audio_position_ms(Audio *a) {
+  g_return_val_if_fail(a != NULL, LYROLL_TIME_UNKNOWN);
   gint64 pos = 0;
   if (!gst_element_query_position(a->pipeline, GST_FORMAT_TIME, &pos)) {
-    return -1;
+    return LYROLL_TIME_UNKNOWN;
   }
-  return pos / GST_MSECOND;
+  a->last_ms = pos / GST_MSECOND;
+  return a->last_ms;
+}
+
+LyrollTimeMs audio_song_ms(const Audio *a) {
+  g_return_val_if_fail(a != NULL, 0);
+  return a->last_ms;
+}
+
+LyrollTimeMs audio_duration_ms(Audio *a) {
+  g_return_val_if_fail(a != NULL, LYROLL_TIME_UNKNOWN);
+  gint64 dur = 0;
+  if (!gst_element_query_duration(a->pipeline, GST_FORMAT_TIME, &dur)) {
+    return LYROLL_TIME_UNKNOWN;
+  }
+  return dur / GST_MSECOND;
+}
+
+static gboolean on_tick(gpointer user_data) {
+  Audio *a = user_data;
+  audio_poll(a);
+  const bool valid = audio_position_ms(a) != LYROLL_TIME_UNKNOWN;
+  if (a->tick_fn != NULL) {
+    a->tick_fn(a->last_ms, valid, a->tick_data);
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+void audio_set_tick(Audio *a, unsigned interval_ms, AudioTickFn fn,
+                    void *user_data) {
+  g_return_if_fail(a != NULL);
+  if (a->tick_id != 0) {
+    g_source_remove(a->tick_id);
+    a->tick_id = 0;
+  }
+  a->tick_fn = fn;
+  a->tick_data = user_data;
+  if (fn != NULL && interval_ms > 0) {
+    a->tick_id = g_timeout_add(interval_ms, on_tick, a);
+  }
 }
 
 void audio_poll(Audio *a) {

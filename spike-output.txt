@@ -1,0 +1,69 @@
+Spike: position vs rate
+file: /home/Johann/Music/TOOL - Sober.mp3
+LISTEN: the second phase must sound slower, pitch unchanged.
+
+--- rate 1.00x ---
+ wall_ms     pos_ms       note
+       0          0   settling
+     201         70   settling
+     401        270   settling
+     601        470           
+     801        666           
+    1001        865           
+    1201       1064           
+    1402       1258           
+    1602       1455           
+    1802       1653           
+    2002       1851           
+    2202       2049           
+    2402       2247           
+    2603       2444           
+    2803       2642           
+    3003       2840           
+    3203       3037           
+    3403       3235           
+    3604       3433           
+    3804       3631           
+    4004       3829           
+    4204       4039           
+    4404       4238           
+    4604       4436           
+    4805       4635           
+measured: position advanced 4165 ms over 4204 ms wall -> ratio 0.991
+
+rate change: position before=4833 ms, right after=-1 ms (jump -4834 ms), seek accepted
+
+--- rate 0.50x ---
+ wall_ms     pos_ms       note
+       0         -1   settling
+     200       4955   settling
+     400       5054   settling
+     600       5153           
+     800       5251           
+    1001       5350           
+    1201       5449           
+    1401       5547           
+    1601       5646           
+    1801       5744           
+    2002       5843           
+    2202       5942           
+    2402       6040           
+    2602       6141           
+    2802       6239           
+    3002       6338           
+    3203       6437           
+    3403       6536           
+    3603       6635           
+    3803       6733           
+    4003       6832           
+    4203       6942           
+    4404       7041           
+    4604       7141           
+    4804       7240           
+measured: position advanced 2087 ms over 4204 ms wall -> ratio 0.496
+
+=== RESULT ===
+ratio at 1.0x: 0.991 (expect ~1.0)
+ratio at 0.5x: 0.496
+VERDICT: SONG TIME. Position advances at the playback rate.
+         Store reported position as-is; no rate conversion.
