@@ -38,6 +38,10 @@ struct Editor {
   char *song_title;
   LyrollTimeMs duration_ms;
   bool seeking; /* guards the position slider while the user drags */
+  /* True while sync_status moves the slider. The slider's value-changed
+   * handler must not treat that as a user seek: doing so issues a flushing
+   * seek ~30 times a second, which cuts the audio up. */
+  bool syncing_scale;
   bool granularity_pinned; /* the user chose it; do not follow the rate */
   LyrollGranularity granularity;
   bool dirty;
@@ -107,8 +111,10 @@ void editor_sync_status(Editor *self) {
   gtk_widget_set_sensitive(self->position_scale, self->duration_ms > 0);
   if (!self->seeking && self->duration_ms > 0) {
     const double frac = (double)pos / (double)self->duration_ms;
+    self->syncing_scale = true;
     gtk_range_set_value(GTK_RANGE(self->position_scale),
                         frac < 0.0 ? 0.0 : (frac > 1.0 ? 1.0 : frac));
+    self->syncing_scale = false;
   }
 
   if (self->time_label != NULL) {
@@ -396,8 +402,8 @@ static void on_clear_clicked(GtkButton *button, gpointer user_data) {
 
 static void on_scale_value_changed(GtkRange *range, gpointer user_data) {
   Editor *self = user_data;
-  if (self->seeking) {
-    return;
+  if (self->seeking || self->syncing_scale) {
+    return; /* only a user drag seeks; the tick's own updates must not */
   }
   if (!editor_has_song(self) || self->duration_ms <= 0) {
     return;
