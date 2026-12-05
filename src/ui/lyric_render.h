@@ -6,7 +6,8 @@
 #include "util/types.h"
 
 /* Draws the lyric text: revealed letters in the foreground colour, the
- * current letter/word highlighted, unrevealed letters dimmed.
+ * current letter/word highlighted, unrevealed letters dimmed in the editor and
+ * hidden in progressive view mode.
  *
  * The renderer owns a copy of lyric data. The Editor supplies that snapshot
  * and the current song time; the renderer rebuilds the LyricView itself so

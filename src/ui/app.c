@@ -29,6 +29,23 @@ struct App {
   char *db_error;
 };
 
+static void app_set_view_mode(App *self, bool view_mode) {
+  if (view_mode && !editor_has_song(self->editor)) {
+    return;
+  }
+  if (editor_is_view_mode(self->editor) == view_mode) {
+    return;
+  }
+
+  editor_set_view_mode(self->editor, view_mode);
+  gtk_widget_set_visible(song_list_widget(self->song_list), !view_mode);
+  if (view_mode) {
+    gtk_window_fullscreen(GTK_WINDOW(self->window));
+  } else {
+    gtk_window_unfullscreen(GTK_WINDOW(self->window));
+  }
+}
+
 Editor *app_editor(App *self) {
   g_return_val_if_fail(self != NULL, NULL);
   return self->editor;
@@ -63,6 +80,7 @@ void app_open_song(App *self, const char *song_id) {
   if (self->open_song_id != NULL && strcmp(self->open_song_id, song_id) == 0) {
     return;
   }
+  app_set_view_mode(self, false);
   /* Persist the previous song before letting go of it. */
   if (editor_has_song(self->editor)) {
     (void)editor_save(self->editor);
@@ -317,6 +335,7 @@ static void on_remove_confirmed(GObject *source, GAsyncResult *result,
     }
     if (self->open_song_id != NULL &&
         strcmp(self->open_song_id, song_id) == 0) {
+      app_set_view_mode(self, false);
       editor_close_song(self->editor);
       g_clear_pointer(&self->open_song_id, g_free);
     }
@@ -427,6 +446,21 @@ static void load_settings(App *self) {
 
 /* ---- window ---------------------------------------------------------- */
 
+static gboolean on_window_key_pressed(GtkEventControllerKey *controller,
+                                      guint keyval, guint keycode,
+                                      GdkModifierType state,
+                                      gpointer user_data) {
+  (void)controller;
+  (void)keycode;
+  (void)state;
+  App *self = user_data;
+  if (keyval == GDK_KEY_Escape && editor_is_view_mode(self->editor)) {
+    app_set_view_mode(self, false);
+    return GDK_EVENT_STOP;
+  }
+  return GDK_EVENT_PROPAGATE;
+}
+
 static gboolean on_close_requested(GtkWindow *window, gpointer user_data) {
   (void)window;
   App *self = user_data;
@@ -451,6 +485,7 @@ static void add_actions(App *self) {
       {"coroll", "<primary>l"},
       {"coroll-restart", "<primary>r"},
       {"settings", "<primary>comma"},
+      {"toggle-view-mode", "F11"},
       {NULL, NULL},
   };
   for (size_t i = 0; app_shortcuts[i][0] != NULL; i++) {
@@ -510,7 +545,10 @@ static void on_import_action(GSimpleAction *action, GVariant *param,
                              gpointer user_data) {
   (void)action;
   (void)param;
-  on_import_requested(user_data);
+  App *self = user_data;
+  if (!editor_is_view_mode(self->editor)) {
+    on_import_requested(self);
+  }
 }
 
 static void on_remove_action(GSimpleAction *action, GVariant *param,
@@ -518,6 +556,9 @@ static void on_remove_action(GSimpleAction *action, GVariant *param,
   (void)action;
   (void)param;
   App *self = user_data;
+  if (editor_is_view_mode(self->editor)) {
+    return;
+  }
   const char *song_id = song_list_selected_id(self->song_list);
   if (song_id != NULL) {
     on_remove_requested(self, song_id);
@@ -528,7 +569,10 @@ static void on_clear_letters_action(GSimpleAction *action, GVariant *param,
                                     gpointer user_data) {
   (void)action;
   (void)param;
-  editor_clear_letters(((App *)user_data)->editor);
+  App *self = user_data;
+  if (!editor_is_view_mode(self->editor)) {
+    editor_clear_letters(self->editor);
+  }
 }
 
 static void on_toggle_granularity_action(GSimpleAction *action, GVariant *param,
@@ -566,6 +610,14 @@ static void on_settings_action(GSimpleAction *action, GVariant *param,
   on_settings_requested(user_data);
 }
 
+static void on_toggle_view_mode_action(GSimpleAction *action, GVariant *param,
+                                       gpointer user_data) {
+  (void)action;
+  (void)param;
+  App *self = user_data;
+  app_set_view_mode(self, !editor_is_view_mode(self->editor));
+}
+
 static void install_window_actions(App *self) {
   /* Designated initialisers keep -Wmissing-field-initializers quiet and make
    * the unused GActionEntry fields explicit. */
@@ -585,6 +637,7 @@ static void install_window_actions(App *self) {
       {.name = "coroll-restart", .activate = on_coroll_restart_action},
       {.name = "coroll-exit", .activate = on_coroll_exit_action},
       {.name = "settings", .activate = on_settings_action},
+      {.name = "toggle-view-mode", .activate = on_toggle_view_mode_action},
   };
   /* Actions belong to the window so they only fire while it has focus. */
   GSimpleActionGroup *group = g_simple_action_group_new();
@@ -667,6 +720,11 @@ App *app_new(GtkApplication *gtk_app) {
   gtk_window_set_child(GTK_WINDOW(self->window), self->split);
   g_signal_connect(self->window, "close-request",
                    G_CALLBACK(on_close_requested), self);
+  GtkEventController *view_keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(view_keys, GTK_PHASE_CAPTURE);
+  g_signal_connect(view_keys, "key-pressed",
+                   G_CALLBACK(on_window_key_pressed), self);
+  gtk_widget_add_controller(self->window, view_keys);
 
   install_window_actions(self);
   add_actions(self);

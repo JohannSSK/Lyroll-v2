@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define HIGHLIGHT_PAD_PX 3.0
+
 /* Colours (sRGB, 0..1). Kept in one place for consistent lyric rendering. */
 typedef struct {
   double revealed[3];
@@ -94,7 +96,7 @@ static double draw_pill(cairo_t *cr, PangoLayout *layout, const char *text,
   PangoRectangle logical;
   pango_layout_get_pixel_extents(layout, NULL, &logical);
 
-  const double pad = 3.0;
+  const double pad = HIGHLIGHT_PAD_PX;
   const double radius = 5.0;
   const double bx = x - pad;
   const double by = y + (double)logical.y - 2.0;
@@ -113,68 +115,35 @@ static double draw_pill(cairo_t *cr, PangoLayout *layout, const char *text,
   return bw;
 }
 
-/* Draw one line split into: revealed before the highlight, the highlighted
- * pill + its text, revealed after it, then the not-yet-sung remainder.
- *
- * Every boundary is clamped to this line, so a line that sits entirely in the
- * not-yet-sung part of the song is drawn fully dimmed and never repeats bytes
- * from an earlier line. */
+/* Draw the non-overlapping pieces prepared by lyric_view_line_parts(). */
 static void draw_line(cairo_t *cr, PangoLayout *layout, const char *text,
-                      LyricSpan line, size_t revealed_end,
-                      LyricSpan highlight, bool has_highlight, double x,
-                      double y) {
-  if (line.end_byte <= line.start_byte) {
-    return;
-  }
-  const size_t line_end = line.end_byte;
-
-  /* The part of this line that has been sung. */
-  size_t rev_end = revealed_end;
-  if (rev_end > line_end) {
-    rev_end = line_end;
-  }
-  if (rev_end < line.start_byte) {
-    rev_end = line.start_byte;
-  }
-
-  /* The highlight, if it falls on this line. */
-  bool hl_here = has_highlight && highlight.start_byte >= line.start_byte &&
-                 highlight.start_byte < line_end;
-  size_t hl_start = hl_here ? highlight.start_byte : 0;
-  size_t hl_end = hl_here ? highlight.end_byte : 0;
-  if (hl_end > line_end) {
-    hl_end = line_end;
-  }
-  /* A highlight that is not fully revealed yet would show unsung letters. */
-  if (hl_start < line.start_byte || hl_end <= hl_start || hl_start > rev_end) {
-    hl_here = false;
-  }
-
+                      LyricLineParts parts, double x, double y) {
   double cursor = x;
+  show_text(cr, layout, text, parts.before.start_byte, parts.before.end_byte,
+            PALETTE.revealed, cursor, y);
+  cursor += layout_text(layout, text, parts.before.start_byte,
+                        parts.before.end_byte);
 
-  /* Revealed letters before the highlight. */
-  const size_t before_end = hl_here ? hl_start : rev_end;
-  show_text(cr, layout, text, line.start_byte, before_end, PALETTE.revealed,
-            cursor, y);
-  cursor += layout_text(layout, text, line.start_byte, before_end);
-
-  if (hl_here) {
-    const double pill_w = draw_pill(cr, layout, text, hl_start, hl_end,
-                                    cursor, y);
-    /* The pill spans the text plus its padding; the text starts at cursor. */
+  if (parts.has_highlight) {
+    /* Leave room after the previous glyph, then inset text in the pill. */
+    const double text_x = cursor + HIGHLIGHT_PAD_PX;
+    const double pill_w = draw_pill(cr, layout, text,
+                                    parts.highlight.start_byte,
+                                    parts.highlight.end_byte, text_x, y);
     cairo_set_source_rgb(cr, PALETTE.highlight_text[0],
                          PALETTE.highlight_text[1], PALETTE.highlight_text[2]);
-    cairo_move_to(cr, cursor, y);
+    cairo_move_to(cr, text_x, y);
     pango_cairo_show_layout(cr, layout);
     cursor += pill_w;
 
-    /* Revealed letters after the highlight. */
-    show_text(cr, layout, text, hl_end, rev_end, PALETTE.revealed, cursor, y);
-    cursor += layout_text(layout, text, hl_end, rev_end);
+    show_text(cr, layout, text, parts.after.start_byte, parts.after.end_byte,
+              PALETTE.revealed, cursor, y);
+    cursor += layout_text(layout, text, parts.after.start_byte,
+                          parts.after.end_byte);
   }
 
-  /* Everything from here to the end of the line is still unsung. */
-  show_text(cr, layout, text, rev_end, line_end, PALETTE.pending, cursor, y);
+  show_text(cr, layout, text, parts.pending.start_byte,
+            parts.pending.end_byte, PALETTE.pending, cursor, y);
 }
 
 static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
@@ -235,21 +204,23 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
   }
 
   for (size_t i = 0; i < self->view.line_count; i++) {
-    /* Centre each line horizontally using its full (revealed + pending)
-     * width, so text does not jump sideways as letters appear. */
+    /* Centre using the full line width plus the highlight pill's padding, so
+     * text does not jump sideways as letters appear. */
     const LyricSpan line = self->view.lines[i];
+    const LyricLineParts parts = lyric_view_line_parts(&self->view, line);
     double line_x = margin;
     if (line.end_byte > line.start_byte) {
       const double line_w = layout_text(layout, self->utf8, line.start_byte,
                                         line.end_byte);
+      const double pill_pad =
+          parts.has_highlight ? 2.0 * HIGHLIGHT_PAD_PX : 0.0;
+      const double content_w = line_w + pill_pad;
       const double avail = (double)width - margin * 2.0;
-      if (line_w < avail) {
-        line_x = margin + (avail - line_w) * 0.5;
+      if (content_w < avail) {
+        line_x = margin + (avail - content_w) * 0.5;
       }
     }
-    draw_line(cr, layout, self->utf8, line, self->view.revealed.end_byte,
-              self->view.highlight, self->view.highlight_index != (size_t)-1,
-              line_x, y);
+    draw_line(cr, layout, self->utf8, parts, line_x, y);
     y += line_h;
   }
 }
