@@ -103,6 +103,61 @@ static void test_partial_and_highlight(void) {
   lb_free(&lb);
 }
 
+static void test_word_highlight_does_not_duplicate_suffix(void) {
+  LyricBuffer lb;
+  build(&lb, "hi there friend");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.granularity = LYROLL_GRANULARITY_WORD;
+  LyricView view;
+
+  /* At 450 ms the 't' is current. Word mode highlights all of "there", but
+   * the still-pending word suffix must not also be drawn as pending text. */
+  assert(lyric_view_build(&lb, utf8, 450, &params, &view));
+  assert(view.revealed.end_byte == 4);
+  const LyricLineParts parts =
+      lyric_view_line_parts(&view, view.lines[0]);
+  assert(parts.has_highlight);
+  assert(parts.before.start_byte == 0 && parts.before.end_byte == 3);
+  assert(parts.highlight.start_byte == 3 && parts.highlight.end_byte == 8);
+  assert(parts.after.start_byte == 8 && parts.after.end_byte == 8);
+  assert(parts.pending.start_byte == 8 && parts.pending.end_byte == 15);
+  lyric_view_clear(&view);
+  free(utf8);
+  lb_free(&lb);
+}
+
+static void test_word_separators_are_not_highlighted(void) {
+  LyricBuffer lb;
+  build(&lb, "hi there\nnext");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.granularity = LYROLL_GRANULARITY_WORD;
+  LyricView view;
+
+  /* The current character is the space after "hi". It must not expand into
+   * a highlight spanning both neighboring words. */
+  assert(lyric_view_build(&lb, utf8, 350, &params, &view));
+  assert(view.highlight_index == 2);
+  assert(view.highlight.start_byte == 0 && view.highlight.end_byte == 0);
+  assert(!lyric_view_line_parts(&view, view.lines[0]).has_highlight);
+  lyric_view_clear(&view);
+
+  /* A revealed newline is a separator too; it must not highlight the prior
+   * line or the next one. */
+  assert(lyric_view_build(&lb, utf8, 950, &params, &view));
+  assert(view.highlight_index == 8);
+  assert(view.highlight.start_byte == 0 && view.highlight.end_byte == 0);
+  for (size_t i = 0; i < view.line_count; i++) {
+    assert(!lyric_view_line_parts(&view, view.lines[i]).has_highlight);
+  }
+  lyric_view_clear(&view);
+  free(utf8);
+  lb_free(&lb);
+}
+
 static void test_scrolls_to_current_line(void) {
   LyricBuffer lb;
   build(&lb, "a\nb\nc\nd\ne\nf");
@@ -172,6 +227,8 @@ int main(void) {
   test_line_of_char();
   test_nothing_revealed();
   test_partial_and_highlight();
+  test_word_highlight_does_not_duplicate_suffix();
+  test_word_separators_are_not_highlighted();
   test_scrolls_to_current_line();
   test_empty_buffer();
   test_utf8_lines();

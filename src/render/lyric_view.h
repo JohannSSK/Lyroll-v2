@@ -43,6 +43,17 @@ typedef struct {
   bool complete;
 } LyricView;
 
+/* Non-overlapping drawing pieces for a single line. If a word highlight
+ * extends past the revealed prefix, its unrevealed characters belong to the
+ * highlight instead of being drawn a second time as pending text. */
+typedef struct {
+  LyricSpan before;
+  LyricSpan highlight;
+  LyricSpan after;
+  LyricSpan pending;
+  bool has_highlight;
+} LyricLineParts;
+
 typedef struct {
   /* Lines kept on screen; the current line scrolls into the last slot. */
   size_t max_lines;
@@ -60,6 +71,10 @@ LyricViewParams lyric_view_default_params(void);
 bool lyric_view_build(const LyricBuffer *lb, const char *utf8,
                       LyrollTimeMs t_ms, const LyricViewParams *params,
                       LyricView *view);
+
+/* Split one displayed line into revealed prefix, highlight, revealed suffix,
+ * and pending suffix without overlapping byte ranges. */
+LyricLineParts lyric_view_line_parts(const LyricView *view, LyricSpan line);
 
 void lyric_view_clear(LyricView *view);
 
