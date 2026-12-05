@@ -98,6 +98,72 @@ static void test_keys_do_not_decide_the_letters(void) {
   lrc_free(&lrc);
 }
 
+/* Alt+Right completes the current word, or skips separators to complete the
+ * next one. A word-completion press timestamps its batch at one instant. */
+static void test_press_word(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]hold the\n[00:01.00]line\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+
+  /* Finish a partially typed word. */
+  assert(coroll_press(&cr, 10)); /* h */
+  assert(coroll_press(&cr, 20)); /* o */
+  assert(coroll_press_word(&cr, 100)); /* ld */
+  assert(cr.cursor == 4);
+  assert(cr.chars[0].time_ms == 10);
+  assert(cr.chars[1].time_ms == 20);
+  assert(cr.chars[2].time_ms == 100);
+  assert(cr.chars[3].time_ms == 100);
+
+  /* Complete the next word, consuming the intervening space. */
+  assert(coroll_press_word(&cr, 200));
+  assert(cr.cursor == 8);
+  for (size_t i = 4; i < 8; i++) {
+    assert(cr.chars[i].time_ms == 200);
+  }
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "hold the") == 0);
+  free(typed);
+
+  /* Newlines separate words too; the next line is completed in one press. */
+  assert(coroll_press_word(&cr, 300));
+  assert(cr.complete);
+  assert(cr.cursor == cr.text.len);
+  for (size_t i = 8; i < cr.text.len; i++) {
+    assert(cr.chars[i].time_ms == 300);
+  }
+  typed = typed_text(&cr);
+  assert(strcmp(typed, "hold the\nline") == 0);
+  free(typed);
+  assert(!coroll_press_word(&cr, 400));
+
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+static void test_press_word_unicode_space(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]one\xC2\xA0two\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+
+  assert(coroll_press_word(&cr, 50));
+  assert(cr.cursor == 3);
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "one") == 0);
+  free(typed);
+
+  assert(coroll_press_word(&cr, 60));
+  assert(cr.complete);
+  typed = typed_text(&cr);
+  assert(strcmp(typed, "one\xC2\xA0two") == 0);
+  free(typed);
+
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
 /* Enter is part of the text and can be pressed like any other character. */
 static void test_enter_is_typed(void) {
   Lrc lrc;
@@ -126,8 +192,8 @@ static void test_enter_is_typed(void) {
   lrc_free(&lrc);
 }
 
-/* Nothing is ever filled in for the user: the take is exactly what was
- * typed, even if that is one character. */
+/* Without the explicit word-completion shortcut, time passing never fills
+ * in text: the take remains exactly the characters that were pressed. */
 static void test_no_auto_fill(void) {
   Lrc lrc;
   parse_into("[00:00.00]abcdef\n[00:01.00]ghij\n", &lrc);
@@ -320,6 +386,8 @@ int main(void) {
   test_text_is_fixed_and_present();
   test_press_any_time();
   test_keys_do_not_decide_the_letters();
+  test_press_word();
+  test_press_word_unicode_space();
   test_enter_is_typed();
   test_no_auto_fill();
   test_backspace();

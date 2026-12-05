@@ -117,6 +117,9 @@ bool editor_coroll_load(Editor *editor, const char *lrc_path);
  * does while a take is live and the line has arrived). */
 bool editor_coroll_key(Editor *editor);
 
+/* Complete the current or next whole word at one song time (Alt+Right). */
+bool editor_coroll_word(Editor *editor);
+
 /* Called by the audio tick: place anything whose window has closed. Returns
  * true when the buffer changed. */
 bool editor_coroll_tick(Editor *editor);

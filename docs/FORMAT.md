@@ -38,8 +38,10 @@ ghost text, and the user types over them at their own pace.
   `raw_time_ms` and `corrected_time_ms`.
 - Every character is taken in order, including the `'\n'` between lines, so
   Enter is typed like any other key. Backspace un-types the last one.
-- Nothing is ever filled in for the user: a take that stops half way stores
-  exactly the half that was typed.
+- Ordinary key presses advance one character. Alt+Right completes the rest of
+  the current word, or skips intervening whitespace and completes the next
+  word; those characters share the current song time. A take that stops halfway
+  stores exactly what was entered.
 - If typing outlives the song, the remainder collapses to the song's end, so
   the result never runs past the audio. Typing ahead of the audio keeps the
   real (earlier) times, so a fast typist is stored at their own pace.
