@@ -103,10 +103,13 @@ SongList *song_list_new(void) {
 
   GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   list->import_button = gtk_button_new_with_label("Import…");
+  gtk_widget_set_tooltip_text(list->import_button, "Import audio (Ctrl+O)");
   gtk_widget_set_hexpand(list->import_button, TRUE);
   g_signal_connect(list->import_button, "clicked",
                    G_CALLBACK(on_import_clicked), list);
   list->remove_button = gtk_button_new_with_label("Remove");
+  gtk_widget_set_tooltip_text(list->remove_button,
+                              "Remove selected song (Ctrl+Shift+Delete)");
   gtk_widget_set_sensitive(list->remove_button, FALSE);
   g_signal_connect(list->remove_button, "clicked",
                    G_CALLBACK(on_remove_clicked), list);

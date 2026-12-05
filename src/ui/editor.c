@@ -18,6 +18,9 @@ static const unsigned RATE_COUNT = G_N_ELEMENTS(RATES);
  * without waking the CPU pointlessly. */
 #define TICK_MS 33
 
+/* Coalesce scrubber motion into one flushing seek after the user pauses. */
+#define SCALE_SEEK_DELAY_MS 100
+
 struct Editor {
   Audio *audio;     /* borrowed */
   Library *library; /* borrowed */
@@ -42,10 +45,11 @@ struct Editor {
   char *song_id;
   char *song_title;
   LyrollTimeMs duration_ms;
-  bool seeking; /* guards the position slider while the user drags */
-  /* True while sync_status moves the slider. The slider's value-changed
-   * handler must not treat that as a user seek: doing so issues a flushing
-   * seek ~30 times a second, which cuts the audio up. */
+  bool seeking; /* true while a scrubber seek is pending */
+  LyrollTimeMs pending_seek_ms;
+  guint seek_timeout_id;
+  /* True while sync_status moves the slider. Programmatic updates must not
+   * be mistaken for user seeks. */
   bool syncing_scale;
   bool granularity_pinned; /* the user chose it; do not follow the rate */
   LyrollGranularity granularity;
@@ -293,6 +297,15 @@ void editor_set_granularity(Editor *self, LyrollGranularity granularity) {
   gtk_widget_queue_draw(self->lyric_area);
 }
 
+void editor_toggle_granularity(Editor *self) {
+  g_return_if_fail(self != NULL);
+  self->granularity_pinned = true;
+  editor_set_granularity(
+      self, self->granularity == LYROLL_GRANULARITY_WORD
+                ? LYROLL_GRANULARITY_LETTER
+                : LYROLL_GRANULARITY_WORD);
+}
+
 void editor_backspace(Editor *self) {
   g_return_if_fail(self != NULL);
   if (!editor_has_song(self)) {
@@ -384,12 +397,7 @@ static void on_save_clicked(GtkButton *button, gpointer user_data) {
 
 static void on_granularity_clicked(GtkButton *button, gpointer user_data) {
   (void)button;
-  Editor *self = user_data;
-  self->granularity_pinned = true;
-  editor_set_granularity(
-      self, self->granularity == LYROLL_GRANULARITY_WORD
-                ? LYROLL_GRANULARITY_LETTER
-                : LYROLL_GRANULARITY_WORD);
+  editor_toggle_granularity(user_data);
 }
 
 static void on_clear_clicked(GtkButton *button, gpointer user_data) {
@@ -397,39 +405,43 @@ static void on_clear_clicked(GtkButton *button, gpointer user_data) {
   editor_clear_letters(user_data);
 }
 
+static gboolean on_scale_seek_timeout(gpointer user_data) {
+  Editor *self = user_data;
+  self->seek_timeout_id = 0;
+  self->seeking = false;
+  if (!editor_has_song(self)) {
+    return G_SOURCE_REMOVE;
+  }
+  (void)audio_seek_ms(self->audio, self->pending_seek_ms);
+  editor_sync_status(self);
+  return G_SOURCE_REMOVE;
+}
+
+static void cancel_pending_scale_seek(Editor *self) {
+  if (self->seek_timeout_id != 0) {
+    g_source_remove(self->seek_timeout_id);
+    self->seek_timeout_id = 0;
+  }
+  self->seeking = false;
+}
+
 static void on_scale_value_changed(GtkRange *range, gpointer user_data) {
   Editor *self = user_data;
-  if (self->seeking || self->syncing_scale) {
-    return; /* only a user drag seeks; the tick's own updates must not */
-  }
-  if (!editor_has_song(self) || self->duration_ms <= 0) {
+  if (self->syncing_scale || !editor_has_song(self) || self->duration_ms <= 0) {
     return;
   }
+
+  /* Keep the user's target visible while coalescing rapid slider/keyboard
+   * changes into one flushing seek. Unlike the old click gesture, this does
+   * not depend on a release signal that GTK may cancel during a drag. */
   const double frac = gtk_range_get_value(range);
-  const LyrollTimeMs target = (LyrollTimeMs)(frac * (double)self->duration_ms);
-  (void)audio_seek_ms(self->audio, target);
-  editor_sync_status(self);
-}
-
-/* Dragging must not fire a seek ten times per second; latch it. */
-static void on_scale_pressed(GtkGestureClick *gesture, int n_press, double x,
-                             double y, gpointer user_data) {
-  (void)gesture;
-  (void)n_press;
-  (void)x;
-  (void)y;
-  ((Editor *)user_data)->seeking = true;
-}
-
-static void on_scale_released(GtkGestureClick *gesture, int n_press, double x,
-                              double y, gpointer user_data) {
-  (void)gesture;
-  (void)n_press;
-  (void)x;
-  (void)y;
-  Editor *self = user_data;
-  self->seeking = false;
-  on_scale_value_changed(GTK_RANGE(self->position_scale), self);
+  self->pending_seek_ms = (LyrollTimeMs)(frac * (double)self->duration_ms);
+  self->seeking = true;
+  if (self->seek_timeout_id != 0) {
+    g_source_remove(self->seek_timeout_id);
+  }
+  self->seek_timeout_id =
+      g_timeout_add(SCALE_SEEK_DELAY_MS, on_scale_seek_timeout, self);
 }
 
 /* Typing surface: every key press that produces text becomes a letter.
@@ -447,14 +459,15 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller,
   if ((state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK)) != 0) {
     return GDK_EVENT_PROPAGATE;
   }
-  gunichar codepoint = gdk_keyval_to_unicode(keyval);
-  if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
-    codepoint = '\n';
-  }
   if (keyval == GDK_KEY_BackSpace) {
     editor_backspace(self);
     return GDK_EVENT_STOP;
   }
+  if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+    editor_type_codepoint(self, '\n');
+    return GDK_EVENT_STOP;
+  }
+  const gunichar codepoint = gdk_keyval_to_unicode(keyval);
   if (codepoint == 0 || g_unichar_iscntrl(codepoint)) {
     return GDK_EVENT_PROPAGATE;
   }
@@ -526,7 +539,7 @@ static GtkWidget *make_transport(Editor *self) {
   gtk_widget_set_tooltip_text(
       self->granularity_button,
       "Highlight a letter (typing) or a whole word (replay). Follows the "
-      "playback rate until you press it.");
+      "playback rate until you press it (Ctrl+G).");
   g_signal_connect(self->granularity_button, "clicked",
                    G_CALLBACK(on_granularity_clicked), self);
   gtk_box_append(GTK_BOX(bar), self->granularity_button);
@@ -593,12 +606,11 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
   gtk_scale_set_draw_value(GTK_SCALE(self->position_scale), FALSE);
   gtk_widget_set_hexpand(self->position_scale, TRUE);
   gtk_widget_set_sensitive(self->position_scale, FALSE);
+  gtk_widget_set_tooltip_text(
+      self->position_scale,
+      "Seek through the song. Use Ctrl+Left/Right for 5-second jumps.");
   g_signal_connect(self->position_scale, "value-changed",
                    G_CALLBACK(on_scale_value_changed), self);
-  GtkGesture *click = gtk_gesture_click_new();
-  g_signal_connect(click, "pressed", G_CALLBACK(on_scale_pressed), self);
-  g_signal_connect(click, "released", G_CALLBACK(on_scale_released), self);
-  gtk_widget_add_controller(self->position_scale, GTK_EVENT_CONTROLLER(click));
   gtk_box_append(GTK_BOX(scale_box), self->position_scale);
   gtk_box_append(GTK_BOX(self->root), scale_box);
 
@@ -624,7 +636,8 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
   gtk_box_append(GTK_BOX(footer), self->status_label);
 
   GtkWidget *clear = gtk_button_new_with_label("Clear letters");
-  gtk_widget_set_tooltip_text(clear, "Delete every letter of this song");
+  gtk_widget_set_tooltip_text(
+      clear, "Delete every letter of this song (Ctrl+Shift+Backspace)");
   g_signal_connect(clear, "clicked", G_CALLBACK(on_clear_clicked), self);
   gtk_box_append(GTK_BOX(footer), clear);
 
@@ -652,6 +665,7 @@ void editor_free(Editor *self) {
   if (self == NULL) {
     return;
   }
+  cancel_pending_scale_seek(self);
   if (self->ticking) {
     audio_set_tick(self->audio, 0, NULL, NULL);
   }
@@ -670,6 +684,11 @@ GtkWidget *editor_widget(Editor *self) {
 GtkWidget *editor_lyric_area(Editor *self) {
   g_return_val_if_fail(self != NULL, NULL);
   return self->lyric_area;
+}
+
+GtkWidget *editor_position_scale(Editor *self) {
+  g_return_val_if_fail(self != NULL, NULL);
+  return self->position_scale;
 }
 
 void editor_set_dirty_callback(Editor *self, EditorDirtyFn fn,
@@ -762,6 +781,7 @@ void editor_close_song(Editor *self) {
   if (self == NULL) {
     return;
   }
+  cancel_pending_scale_seek(self);
   if (self->ticking) {
     audio_set_tick(self->audio, 0, NULL, NULL);
     self->ticking = false;

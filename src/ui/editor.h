@@ -66,8 +66,9 @@ void editor_step_rate(Editor *editor, int direction);
 double editor_rate(const Editor *editor);
 bool editor_is_playing(const Editor *editor);
 
-/* The lyric drawing area. */
+/* Lyric stage and scrubber, exposed for integration tests. */
 GtkWidget *editor_lyric_area(Editor *editor);
+GtkWidget *editor_position_scale(Editor *editor);
 
 /* Refresh the status labels from the current audio + buffer state. Called by
  * the audio tick; exported so tests can drive it without a real song. */
@@ -79,3 +80,4 @@ void editor_sync_status(Editor *editor);
  * "Letters"/"Words" button, which then sticks until they press it again. */
 LyrollGranularity editor_granularity(const Editor *editor);
 void editor_set_granularity(Editor *editor, LyrollGranularity granularity);
+void editor_toggle_granularity(Editor *editor);
