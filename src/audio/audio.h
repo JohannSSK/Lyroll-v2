@@ -6,7 +6,7 @@
 #include "util/types.h"
 
 /* GStreamer wrapper. No GStreamer types leak through this header, so the
- * UI code (Raylib now, GTK later) never includes gst headers. */
+ * UI code (GTK) never includes gst headers. */
 
 typedef struct Audio Audio;
 

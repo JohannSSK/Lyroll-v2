@@ -2,9 +2,41 @@
 
 #include <gio/gio.h>
 #include <glib/gstdio.h>
+#include <gst/gst.h>
+#include <gst/pbutils/pbutils.h>
 #include <string.h>
 
 #define ASSET_FILE_NAME "song.mp3"
+
+/* Track length, best effort. Discoverer reads the container's own metadata, so
+ * it is instant and does not need the file to be decoded. A file without any
+ * length metadata (a raw stream) simply gets 0, and the player fills the value
+ * in once it knows better. */
+static LyrollTimeMs probe_duration(const char *path) {
+  /* Import may run before the player exists; GStreamer refuses to create
+   * elements until it is initialised, and gst_init is idempotent. */
+  gst_init(NULL, NULL);
+  GstDiscoverer *discoverer = gst_discoverer_new(2 * GST_SECOND, NULL);
+  if (discoverer == NULL) {
+    return 0;
+  }
+  char *uri = g_filename_to_uri(path, NULL, NULL);
+  GstDiscovererInfo *info = NULL;
+  if (uri != NULL) {
+    info = gst_discoverer_discover_uri(discoverer, uri, NULL);
+    g_free(uri);
+  }
+  LyrollTimeMs ms = 0;
+  if (info != NULL) {
+    const GstClockTime duration = gst_discoverer_info_get_duration(info);
+    if (GST_CLOCK_TIME_IS_VALID(duration)) {
+      ms = (LyrollTimeMs)(duration / GST_MSECOND);
+    }
+    gst_discoverer_info_unref(info);
+  }
+  gst_object_unref(discoverer);
+  return ms;
+}
 
 struct Library {
   Db *db;
@@ -92,7 +124,7 @@ char *library_import(Library *lib, const char *src_path, GError **error) {
       .title = title_from_path(src_path),
       .asset_path = g_build_filename(id, ASSET_FILE_NAME, NULL),
       .original_path = abs_src,
-      .duration_ms = 0,
+      .duration_ms = probe_duration(dest),
       .created_at = g_get_real_time() / G_USEC_PER_SEC,
   };
   const bool recorded = db_insert_song(lib->db, &rec);

@@ -13,6 +13,7 @@ struct Audio {
   GstElement *sink;
   double rate;
   LyrollTimeMs last_ms; /* last valid song time, or the last seek target */
+  LyrollTimeMs duration_ms; /* cached track length, or LYROLL_TIME_UNKNOWN */
   guint tick_id;
   AudioTickFn tick_fn;
   void *tick_data;
@@ -122,6 +123,7 @@ bool audio_open(Audio *a, const char *path) {
   g_object_set(a->src, "location", path, NULL);
   a->rate = 1.0;
   a->last_ms = 0;
+  a->duration_ms = LYROLL_TIME_UNKNOWN;
   a->eos = false;
   a->playing = false;
 
@@ -139,6 +141,15 @@ bool audio_open(Audio *a, const char *path) {
     audio_poll(a);
     g_printerr("Pipeline did not preroll (is an MP3 decoder installed?)\n");
     return false;
+  }
+
+  /* Preroll alone does not always make the duration queryable: some demuxers
+   * only answer once the pipeline has actually run. Try now, and let the tick
+   * keep trying (see on_tick) without ever overwriting a known length. */
+  gint64 dur = 0;
+  if (gst_element_query_duration(a->pipeline, GST_FORMAT_TIME, &dur) &&
+      dur > 0) {
+    a->duration_ms = dur / GST_MSECOND;
   }
   return true;
 }
@@ -231,11 +242,15 @@ LyrollTimeMs audio_song_ms(const Audio *a) {
 
 LyrollTimeMs audio_duration_ms(Audio *a) {
   g_return_val_if_fail(a != NULL, LYROLL_TIME_UNKNOWN);
-  gint64 dur = 0;
-  if (!gst_element_query_duration(a->pipeline, GST_FORMAT_TIME, &dur)) {
-    return LYROLL_TIME_UNKNOWN;
+  if (a->duration_ms == LYROLL_TIME_UNKNOWN) {
+    /* The demuxer may only know the length after playback started. */
+    gint64 dur = 0;
+    if (gst_element_query_duration(a->pipeline, GST_FORMAT_TIME, &dur) &&
+        dur > 0) {
+      a->duration_ms = dur / GST_MSECOND;
+    }
   }
-  return dur / GST_MSECOND;
+  return a->duration_ms;
 }
 
 static gboolean on_tick(gpointer user_data) {

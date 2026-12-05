@@ -18,6 +18,7 @@ gio = dependency('gio-2.0')
 # include_type system: GTK's own headers must not trip our -Werror/-Wpedantic.
 gtk = dependency('gtk4', version: '>=4.10', include_type: 'system') # GtkFileDialog
 gst = dependency('gstreamer-1.0')
+gst_pbutils = dependency('gstreamer-pbutils-1.0')
 sqlite = dependency('sqlite3')
 
 # Toolkit-free core: stdlib only. No GTK, GStreamer, SQLite or GLib in here.
@@ -25,6 +26,14 @@ core = static_library(
   'lyroll_core',
   'src/core/lyric_buffer.c',
   include_directories: inc,
+)
+
+# Lyric layout: pure C layout maths, depends only on core. No GTK.
+render_lib = static_library(
+  'lyroll_render',
+  'src/render/lyric_view.c',
+  include_directories: inc,
+  link_with: core,
 )
 
 # Timing: raw -> corrected. Pure math, depends only on core.
@@ -49,7 +58,7 @@ library_lib = static_library(
   'lyroll_library',
   'src/library/library.c',
   include_directories: inc,
-  dependencies: [glib, gio],
+  dependencies: [glib, gio, gst, gst_pbutils],
   link_with: db_lib,
 )
 
@@ -61,12 +70,31 @@ audio_lib = static_library(
   dependencies: [glib, gst],
 )
 
+# GTK layers. The widget may use gtk4-layer-shell when it is installed; it is
+# optional and the build stays green without it.
+layer_shell = dependency('gtk4-layer-shell-0', required: false)
+
+ui_lib = static_library(
+  'lyroll_ui',
+  [
+    'src/ui/app.c',
+    'src/ui/editor.c',
+    'src/ui/lyric_render.c',
+    'src/ui/song_list.c',
+    'src/widget/lyric_widget.c',
+  ],
+  include_directories: inc,
+  dependencies: [gtk, glib, layer_shell],
+  link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib],
+  c_args: layer_shell.found() ? ['-DLYROLL_HAVE_LAYER_SHELL=1'] : [],
+)
+
 executable(
   'lyroll',
   'src/main.c',
   include_directories: inc,
   dependencies: [gtk, glib],
-  link_with: [core, timing, db_lib, library_lib, audio_lib],
+  link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib, ui_lib],
 )
 
 # Developer tools (not installed, not tests).
@@ -95,6 +123,14 @@ if get_option('tests')
   )
   test('lyric_buffer', test_lyric_buffer)
 
+  test_lyric_view = executable(
+    'test_lyric_view',
+    'tests/test_lyric_view.c',
+    include_directories: inc,
+    link_with: [core, render_lib],
+  )
+  test('lyric_view', test_lyric_view)
+
   test_correction = executable(
     'test_correction',
     'tests/test_correction.c',
@@ -121,4 +157,22 @@ if get_option('tests')
     link_with: [core, db_lib, library_lib],
   )
   test('library', test_library)
+
+  # Full author -> save -> reload -> replay cycle. Needs a display-less GTK
+  # build (no window is ever shown) plus GStreamer and SQLite.
+  test_editor = executable(
+    'test_editor',
+    'tests/test_editor.c',
+    include_directories: inc,
+    dependencies: [gtk, glib, gio, gst, gst_pbutils, sqlite],
+    link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib,
+                ui_lib],
+  )
+  # The editor test builds GTK widgets but never shows a window; it accepts any
+  # GDK backend, including headless Broadway. Exit code 77 means "no display",
+  # which meson reports as a skip rather than a failure.
+  editor_env = environment()
+  editor_env.set('LYROLL_TEST_ANY_BACKEND', '1')
+  test('editor', test_editor, timeout: 120, env: editor_env,
+       protocol: 'exitcode')
 endif

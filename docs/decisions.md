@@ -139,6 +139,34 @@ slowed down).
 Reason: chosen as the v1 flow. Tap-mode and line anchors are later options
 if typing lag is too large (see the timing spike).
 
+### Highlight granularity follows the rate
+
+Decision: while the song plays slowed (authoring) the highlight covers one
+letter; at 1x (replay) it covers the whole word. The user can pin either with
+the Letters/Words button in the transport.
+
+Reason: the stored unit is a letter, and a letter is what you need to see
+while you are placing it. At full speed a letter highlight is gone in under
+100 ms, which reads as flicker, so the replay view widens to the word that
+contains the current letter. Pinning exists because "the app guesses" is
+worse than "the app defaults" when the user disagrees.
+
+Rejected: always letters (unreadable at 1x); always words (no per-letter
+feedback while authoring); a preferences dialog for one knob.
+
+### Layout maths live outside the GTK layer
+
+Decision: `render/lyric_view.c` computes the visible text, the scroll
+position and the highlighted byte spans from (buffer, song time) alone. The
+GTK widgets only draw what it returns.
+
+Reason: the same numbers have to drive two different surfaces (window and
+display widget) and both authoring and replay. Keeping the maths GTK-free
+means it is unit-tested (`tests/test_lyric_view.c`) and cannot drift between
+the two surfaces.
+
+Rejected: each widget computing its own layout.
+
 ## Widget
 
 ### Two surfaces: main window + layer-shell widget
@@ -156,6 +184,21 @@ Decision: the widget never takes input or keyboard focus.
 
 Reason: typing into a layer-shell surface is bad UX. All authoring happens
 in the main window.
+
+### The widget degrades without layer-shell
+
+Decision: the widget uses gtk4-layer-shell when the build has it and the
+compositor supports it. Otherwise it is an undecorated, always-on-top,
+non-focusable window. In both cases it never takes input.
+
+Reason: layer-shell is a wlroots contract that GNOME's Mutter does not
+implement, and the display-only behaviour (glanceable lyrics that do not
+steal focus) is worth having even without layer placement. Making the
+dependency optional also keeps the build working on machines that do not
+package gtk4-layer-shell.
+
+Rejected: hard-requiring gtk4-layer-shell (breaks GNOME and minimal
+installs); dropping the widget on those systems (it is a v1 exit criterion).
 
 ### One player, shared state
 
