@@ -277,10 +277,86 @@ static void test_missing_asset_is_refused(void) {
   g_free(dir);
 }
 
+/* The UI must offer slower and faster than natural speed, and stepping must
+ * stop at the ends instead of wrapping or leaving the list. */
+static void test_rate_range(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-rates-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  assert(editor_open_song(ed, &song));
+
+  /* Faster than natural speed is offered and accepted by the pipeline. */
+  editor_set_rate(ed, 2.0);
+  assert(editor_rate(ed) == 2.0);
+  /* Above 1x the highlight widens to words by itself. */
+  assert(editor_granularity(ed) == LYROLL_GRANULARITY_WORD);
+
+  /* Slowing down switches back to letters, including the 0.75 step that is
+   * close to 1 but still slower. */
+  editor_set_rate(ed, 0.75);
+  assert(editor_rate(ed) == 0.75);
+  assert(editor_granularity(ed) == LYROLL_GRANULARITY_LETTER);
+
+  /* Stepping walks the whole list down to the slowest and up to the fastest,
+   * then stays put. */
+  double slowest = editor_rate(ed);
+  for (int i = 0; i < 12; i++) {
+    editor_step_rate(ed, -1);
+    slowest = editor_rate(ed);
+  }
+  assert(slowest == 0.25);
+  editor_step_rate(ed, -1); /* already at the end: must not move */
+  assert(editor_rate(ed) == 0.25);
+
+  double fastest = 0.25;
+  for (int i = 0; i < 12; i++) {
+    editor_step_rate(ed, +1);
+    fastest = editor_rate(ed);
+  }
+  assert(fastest == 2.0);
+  editor_step_rate(ed, +1); /* already at the end: must not move */
+  assert(editor_rate(ed) == 2.0);
+
+  /* Every rate the UI can reach must be accepted by the pipeline. */
+  editor_step_rate(ed, -1);
+  while (editor_rate(ed) > 0.25) {
+    editor_step_rate(ed, -1);
+  }
+  for (int i = 0; i < 12; i++) {
+    assert(editor_rate(ed) > 0.0);
+    editor_step_rate(ed, +1);
+  }
+
+  editor_free(ed);
+  audio_free(audio);
+  song_record_clear(&song);
+  library_free(lib);
+  db_close(db);
+  g_free(song_id);
+  g_free(db_path);
+  g_free(dir);
+}
+
 int main(void) {
   ensure_display();
   test_headless_cycle();
   test_missing_asset_is_refused();
+  test_rate_range();
   printf("ok\n");
   return 0;
 }

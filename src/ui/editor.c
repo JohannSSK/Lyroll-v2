@@ -4,10 +4,15 @@
 #include <string.h>
 
 #include "ui/lyric_render.h"
-/* Playback rates offered by the UI. Slow enough to type along, fast enough
- * to check the result. */
-static const double RATES[] = {0.25, 0.33, 0.5, 0.75, 1.0};
+/* Playback rates offered by the UI. Down to 0.25x so there is room to type
+ * along, up to 2x so a long song can be skimmed while checking that letters
+ * land where they should. GStreamer's scaletempo handles both directions. */
+static const double RATES[] = {0.25, 0.33, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 static const unsigned RATE_COUNT = G_N_ELEMENTS(RATES);
+
+/* Writers of a "slower" report assume below-natural speed. The automatic
+ * letters/words switch keys off this, not off an exact 1.0 comparison. */
+#define RATE_NATURAL 1.0
 
 /* How often the transport refreshes while playing. 30 Hz looks continuous
  * without waking the CPU pointlessly. */
@@ -38,6 +43,10 @@ struct Editor {
   char *song_title;
   LyrollTimeMs duration_ms;
   bool seeking; /* guards the position slider while the user drags */
+  /* True while sync_status moves the slider. The slider's value-changed
+   * handler must not treat that as a user seek: doing so issues a flushing
+   * seek ~30 times a second, which cuts the audio up. */
+  bool syncing_scale;
   bool granularity_pinned; /* the user chose it; do not follow the rate */
   LyrollGranularity granularity;
   bool dirty;
@@ -105,8 +114,10 @@ void editor_sync_status(Editor *self) {
   gtk_widget_set_sensitive(self->position_scale, self->duration_ms > 0);
   if (!self->seeking && self->duration_ms > 0) {
     const double frac = (double)pos / (double)self->duration_ms;
+    self->syncing_scale = true;
     gtk_range_set_value(GTK_RANGE(self->position_scale),
                         frac < 0.0 ? 0.0 : (frac > 1.0 ? 1.0 : frac));
+    self->syncing_scale = false;
   }
 
   if (self->time_label != NULL) {
@@ -199,10 +210,12 @@ void editor_set_rate(Editor *self, double rate) {
   self->tick_count = 0;
   (void)audio_set_rate(self->audio, snapped);
   if (!self->granularity_pinned) {
-    /* Full speed -> words; slowed down -> letters. */
+    /* Natural speed or faster -> words (a letter is gone too quickly to read);
+     * slowed down -> letters (that is what you are placing).
+     * RATE_NATURAL is exact here because the values come from RATES[]. */
     editor_set_granularity(
-        self, snapped >= 0.99 ? LYROLL_GRANULARITY_WORD
-                              : LYROLL_GRANULARITY_LETTER);
+        self, snapped >= RATE_NATURAL ? LYROLL_GRANULARITY_WORD
+                                      : LYROLL_GRANULARITY_LETTER);
   }
   editor_sync_status(self);
 }
@@ -386,8 +399,8 @@ static void on_clear_clicked(GtkButton *button, gpointer user_data) {
 
 static void on_scale_value_changed(GtkRange *range, gpointer user_data) {
   Editor *self = user_data;
-  if (self->seeking) {
-    return;
+  if (self->seeking || self->syncing_scale) {
+    return; /* only a user drag seeks; the tick's own updates must not */
   }
   if (!editor_has_song(self) || self->duration_ms <= 0) {
     return;
