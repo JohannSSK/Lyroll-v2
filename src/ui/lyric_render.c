@@ -3,8 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Colours (sRGB, 0..1). Kept in one place so the window and the display
- * widget agree. */
+/* Colours (sRGB, 0..1). Kept in one place for consistent lyric rendering. */
 typedef struct {
   double revealed[3];
   double pending[3];

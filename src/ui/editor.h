@@ -26,8 +26,6 @@ typedef struct Editor Editor;
 
 /* Called when the letters changed in a way worth persisting. */
 typedef void (*EditorDirtyFn)(void *user_data);
-/* Called when the user asks for the display widget. */
-typedef void (*EditorWidgetFn)(void *user_data);
 
 Editor *editor_new(Audio *audio, Library *library, Db *db);
 void editor_free(Editor *editor);
@@ -36,8 +34,6 @@ GtkWidget *editor_widget(Editor *editor);
 
 void editor_set_dirty_callback(Editor *editor, EditorDirtyFn fn,
                                void *user_data);
-void editor_set_widget_callback(Editor *editor, EditorWidgetFn fn,
-                                void *user_data);
 
 /* Start editing a song. Loads its letters from the database. */
 bool editor_open_song(Editor *editor, const SongRecord *song);
@@ -50,7 +46,7 @@ const char *editor_song_id(const Editor *editor);
  * failed. */
 bool editor_save(Editor *editor);
 
-/* The buffer being edited, for saving and for the display widget. */
+/* The buffer being edited, for saving and live rendering. */
 const LyricBuffer *editor_buffer(const Editor *editor);
 
 /* Song time currently usable for a timestamp: audio_song_ms() when a song is
@@ -70,7 +66,7 @@ void editor_step_rate(Editor *editor, int direction);
 double editor_rate(const Editor *editor);
 bool editor_is_playing(const Editor *editor);
 
-/* The transport row (kept public so the App can mirror state in a widget). */
+/* The lyric drawing area. */
 GtkWidget *editor_lyric_area(Editor *editor);
 
 /* Refresh the status labels from the current audio + buffer state. Called by

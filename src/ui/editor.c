@@ -56,8 +56,6 @@ struct Editor {
 
   EditorDirtyFn dirty_fn;
   void *dirty_data;
-  EditorWidgetFn widget_fn;
-  void *widget_data;
 };
 
 /* ---- helpers --------------------------------------------------------- */
@@ -384,14 +382,6 @@ static void on_save_clicked(GtkButton *button, gpointer user_data) {
   editor_save(user_data);
 }
 
-static void on_widget_clicked(GtkButton *button, gpointer user_data) {
-  (void)button;
-  Editor *self = user_data;
-  if (self->widget_fn != NULL) {
-    self->widget_fn(self->widget_data);
-  }
-}
-
 static void on_granularity_clicked(GtkButton *button, gpointer user_data) {
   (void)button;
   Editor *self = user_data;
@@ -589,12 +579,6 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
   gtk_widget_add_css_class(self->save_label, "caption");
   gtk_box_append(GTK_BOX(header), self->save_label);
 
-  GtkWidget *widget_button = gtk_button_new_with_label("Show widget");
-  gtk_widget_set_tooltip_text(widget_button,
-                              "Display-only layer-shell widget (Ctrl+W)");
-  g_signal_connect(widget_button, "clicked", G_CALLBACK(on_widget_clicked),
-                   self);
-  gtk_box_append(GTK_BOX(header), widget_button);
   gtk_box_append(GTK_BOX(self->root), header);
 
   /* Transport. */
@@ -618,7 +602,7 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
   gtk_box_append(GTK_BOX(scale_box), self->position_scale);
   gtk_box_append(GTK_BOX(self->root), scale_box);
 
-  /* The lyric stage, with a hint drawn by the widget when empty. */
+  /* The lyric stage, with an empty-state hint from the renderer. */
   GtkWidget *stage = gtk_frame_new(NULL);
   gtk_widget_set_margin_start(stage, 12);
   gtk_widget_set_margin_end(stage, 12);
@@ -651,11 +635,15 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
   gtk_box_append(GTK_BOX(footer), save);
   gtk_box_append(GTK_BOX(self->root), footer);
 
-  /* Key capture lives on the stage so text fields elsewhere keep their keys. */
+  /* Keep initial focus in the editor, then capture keys at its root rather
+   * than only on the drawing area. Clicking Play or another editor control
+   * moves focus, but typing should still enter lyrics. Modified shortcuts
+   * propagate. */
   gtk_widget_set_focusable(self->lyric_area, TRUE);
   GtkEventController *keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
   g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key_pressed), self);
-  gtk_widget_add_controller(self->lyric_area, keys);
+  gtk_widget_add_controller(self->root, keys);
 
   return self;
 }
@@ -689,13 +677,6 @@ void editor_set_dirty_callback(Editor *self, EditorDirtyFn fn,
   g_return_if_fail(self != NULL);
   self->dirty_fn = fn;
   self->dirty_data = user_data;
-}
-
-void editor_set_widget_callback(Editor *self, EditorWidgetFn fn,
-                                void *user_data) {
-  g_return_if_fail(self != NULL);
-  self->widget_fn = fn;
-  self->widget_data = user_data;
 }
 
 /* A song that cannot be played must not stay open: typing into it would stamp

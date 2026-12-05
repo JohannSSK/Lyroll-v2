@@ -12,8 +12,7 @@
  * Pure C on purpose (no GTK): the UI feeds in the buffer plus its UTF-8 and
  * gets back which lines to draw and which byte spans are revealed and
  * highlighted. Keeping it here means replay rendering is unit-testable
- * without a display, and the main window and the layer-shell widget get
- * identical numbers from the same function.
+ * without a display, and every renderer can use the same layout result.
  *
  * Text model: letters live in one LyricBuffer; '\n' starts a new line. */
 
