@@ -15,6 +15,9 @@ struct App {
   GtkApplication *gtk_app; /* borrowed */
   GtkWidget *window;
   GtkWidget *split;
+  /* "Library" or "Settings": the settings page is a real page in the window
+   * rather than a pop-up, so it gets the whole width for its sections. */
+  GtkWidget *stack;
   SongList *song_list;
   Editor *editor;
 
@@ -397,16 +400,26 @@ static void on_editor_dirty(void *user_data) {
  * editor remembers the values for the next one. */
 static void apply_settings(App *self) {
   editor_apply_settings(self->editor, &self->settings);
+  if (self->split != NULL) {
+    gtk_paned_set_position(GTK_PANED(self->split), self->settings.sidebar_width);
+  }
 }
 
-static void close_settings_dialog(App *self) {
-  if (self->settings_dialog == NULL) {
+static void show_settings_page(App *self, bool show) {
+  if (self->stack == NULL) {
     return;
   }
-  GtkWidget *dialog = settings_dialog_widget(self->settings_dialog);
-  if (dialog != NULL) {
-    gtk_window_close(GTK_WINDOW(dialog));
+  gtk_stack_set_visible_child_name(
+      GTK_STACK(self->stack), show ? "settings" : "library");
+}
+
+/* Leaving the page without applying throws the edits away. */
+static void on_settings_cancel(void *user_data) {
+  App *self = user_data;
+  if (self->settings_dialog != NULL) {
+    settings_dialog_set_values(self->settings_dialog, &self->settings);
   }
+  show_settings_page(self, false);
 }
 
 static void on_settings_apply(void *user_data, const LyrollSettings *values) {
@@ -424,20 +437,29 @@ static void on_settings_apply(void *user_data, const LyrollSettings *values) {
                               "The settings could not be saved.");
     return;
   }
-  close_settings_dialog(self);
+  show_settings_page(self, false);
 }
 
 static void on_settings_requested(App *self) {
-  if (self->settings_dialog != NULL) {
-    settings_dialog_set_values(self->settings_dialog, &self->settings);
-    settings_dialog_present(self->settings_dialog);
-    return;
+  if (self->settings_dialog == NULL) {
+    /* Embedded from the start: the page is a child of the main window, so the
+     * lyrics' sizes can be judged in the window they apply to. */
+    self->settings_dialog = settings_dialog_new(&self->settings);
+    settings_dialog_set_apply_callback(self->settings_dialog, on_settings_apply,
+                                       self);
+    settings_dialog_set_cancel_callback(self->settings_dialog, on_settings_cancel,
+                                        self);
+    GtkWidget *body = settings_dialog_body(self->settings_dialog);
+    if (body != NULL) {
+      GtkWidget *padding = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+      gtk_widget_set_margin_start(padding, 6);
+      gtk_widget_set_margin_end(padding, 6);
+      gtk_box_append(GTK_BOX(padding), body);
+      gtk_stack_add_named(GTK_STACK(self->stack), padding, "settings");
+    }
   }
-  self->settings_dialog =
-      settings_dialog_new(GTK_WINDOW(self->window), &self->settings);
-  settings_dialog_set_apply_callback(self->settings_dialog, on_settings_apply,
-                                     self);
-  settings_dialog_present(self->settings_dialog);
+  settings_dialog_set_values(self->settings_dialog, &self->settings);
+  show_settings_page(self, true);
 }
 
 static void load_settings(App *self) {
@@ -469,6 +491,14 @@ static gboolean on_window_key_pressed(GtkEventControllerKey *controller,
   App *self = user_data;
   if (keyval == GDK_KEY_Escape && editor_is_view_mode(self->editor)) {
     app_set_view_mode(self, false);
+    return GDK_EVENT_STOP;
+  }
+  /* Escape leaves the settings page without applying, like Cancel. */
+  if (keyval == GDK_KEY_Escape && self->settings_dialog != NULL &&
+      gtk_stack_get_visible_child_name(GTK_STACK(self->stack)) != NULL &&
+      g_strcmp0(gtk_stack_get_visible_child_name(GTK_STACK(self->stack)),
+                "settings") == 0) {
+    on_settings_cancel(self);
     return GDK_EVENT_STOP;
   }
   return GDK_EVENT_PROPAGATE;
@@ -544,14 +574,16 @@ static void on_back_action(GSimpleAction *action, GVariant *param,
                            gpointer user_data) {
   (void)action;
   (void)param;
-  editor_seek_relative(((App *)user_data)->editor, -5000);
+  editor_seek_relative(((App *)user_data)->editor,
+                       -editor_seek_step(((App *)user_data)->editor));
 }
 
 static void on_forward_action(GSimpleAction *action, GVariant *param,
                               gpointer user_data) {
   (void)action;
   (void)param;
-  editor_seek_relative(((App *)user_data)->editor, 5000);
+  editor_seek_relative(((App *)user_data)->editor,
+                       editor_seek_step(((App *)user_data)->editor));
 }
 
 static void on_import_action(GSimpleAction *action, GVariant *param,
@@ -693,6 +725,15 @@ App *app_new(GtkApplication *gtk_app) {
   gtk_paned_set_shrink_start_child(GTK_PANED(self->split), FALSE);
   gtk_paned_set_resize_start_child(GTK_PANED(self->split), FALSE);
 
+  /* The library and the settings page share the window: a stack swaps them,
+   * so Settings is a page with real room for its sections and the header bar
+   * stays put. */
+  self->stack = gtk_stack_new();
+  gtk_stack_set_transition_type(GTK_STACK(self->stack),
+                                GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+  gtk_stack_set_transition_duration(GTK_STACK(self->stack), 120);
+  gtk_stack_add_named(GTK_STACK(self->stack), self->split, "library");
+
   self->window = gtk_application_window_new(gtk_app);
   gtk_window_set_title(GTK_WINDOW(self->window), "Lyroll");
   gtk_window_set_default_size(GTK_WINDOW(self->window), 1080, 640);
@@ -712,7 +753,7 @@ App *app_new(GtkApplication *gtk_app) {
       "This song is in CoRoll: its text is fixed and you perform the timing");
   gtk_widget_set_visible(self->coroll_badge, FALSE);
 
-  GtkWidget *coroll_button = gtk_button_new_with_label("CoRoll…");
+  GtkWidget *coroll_button = gtk_button_new_with_label("CoRoll");
   gtk_widget_set_tooltip_text(
       coroll_button,
       "Perform an .lrc: import its text, then hit keys in time (Ctrl+L)");
@@ -728,9 +769,11 @@ App *app_new(GtkApplication *gtk_app) {
   gtk_widget_add_css_class(settings_button, "flat");
   g_signal_connect_swapped(settings_button, "clicked",
                            G_CALLBACK(on_settings_requested), self);
+  /* Packed last, so it sits next to the window controls and stays clickable
+   * when the title bar is narrow. */
   gtk_header_bar_pack_end(GTK_HEADER_BAR(header), settings_button);
   gtk_window_set_titlebar(GTK_WINDOW(self->window), header);
-  gtk_window_set_child(GTK_WINDOW(self->window), self->split);
+  gtk_window_set_child(GTK_WINDOW(self->window), self->stack);
   g_signal_connect(self->window, "close-request",
                    G_CALLBACK(on_close_requested), self);
   GtkEventController *view_keys = gtk_event_controller_key_new();

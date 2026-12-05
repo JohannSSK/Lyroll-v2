@@ -17,9 +17,12 @@
  * testable headlessly and makes "apply" one atomic step in the App. */
 
 struct SettingsDialog {
-  GtkWindow *window; /* a strong ref, so it outlives its parent if it must */
-  guint destroy_id;  /* ::destroy, to learn when GTK itself took it away */
   GtkWidget *error_label;
+  GtkWidget *reset_button;
+
+  /* Called when Cancel is pressed; the App swaps back to the library page. */
+  SettingsCancelFn cancel_fn;
+  void *cancel_data;
 
   GtkWidget *offset_scale;
   GtkWidget *offset_label;
@@ -28,6 +31,21 @@ struct SettingsDialog {
 
   GtkWidget *editor_font_spin;
   GtkWidget *editor_lines_spin;
+
+  GtkWidget *view_font_spin;
+  GtkWidget *view_lines_spin;
+  GtkWidget *sidebar_spin;
+  GtkWidget *seek_spin;
+  GtkWidget *autosave_spin;
+  GtkWidget *granularity_drop;
+  GtkWidget *practice_loop_switch;
+  GtkWidget *follow_switch;
+
+  /* Everything the page builds, so the body can be handed to the window and
+   * the count is testable. */
+  GtkWidget *body;
+  GtkWidget *scroller;
+  size_t control_count;
 
   SettingsApplyFn apply_fn;
   void *apply_data;
@@ -92,6 +110,25 @@ static GtkWidget *spin(double min, double max, double step, double value,
 }
 
 /* Index of the offered rate closest to `rate`. */
+static GtkWidget *toggle(bool value) {
+  GtkWidget *sw = gtk_switch_new();
+  gtk_switch_set_active(GTK_SWITCH(sw), value);
+  gtk_widget_set_valign(sw, GTK_ALIGN_CENTER);
+  return sw;
+}
+
+static GtkWidget *granularity_dropdown(LyrollGranularity current) {
+  /* Static: gtk_drop_down_new_from_strings copies the strings but keeps the
+   * array, so a stack array here would be read after this returns. */
+  static const char *const names[SETTINGS_GRANULARITY_COUNT] = {"Letters",
+                                                               "Words"};
+  GtkWidget *drop = gtk_drop_down_new_from_strings((const char **)names);
+  gtk_drop_down_set_selected(
+      GTK_DROP_DOWN(drop),
+      (guint)settings_granularity_to_choice(current));
+  return drop;
+}
+
 static size_t rate_index(double rate) {
   size_t best = 0;
   for (size_t i = 0; i < G_N_ELEMENTS(RATE_STEPS); i++) {
@@ -146,7 +183,15 @@ static void on_rate_changed(GtkRange *range, gpointer user_data) {
 static void on_cancel(GtkButton *button, gpointer user_data) {
   SettingsDialog *self = user_data;
   (void)button;
-  gtk_window_close(self->window);
+  if (self->cancel_fn != NULL) {
+    self->cancel_fn(self->cancel_data);
+  }
+}
+
+/* Reset only touches the page; Apply is still needed to store it. */
+static void on_reset(GtkButton *button, gpointer user_data) {
+  (void)button;
+  settings_dialog_reset_defaults(user_data);
 }
 
 static void on_apply(GtkButton *button, gpointer user_data) {
@@ -161,33 +206,13 @@ static void on_apply(GtkButton *button, gpointer user_data) {
 
 /* ---- public API ------------------------------------------------------ */
 
-static void on_window_destroy(GtkWidget *widget, gpointer user_data) {
-  (void)widget;
-  SettingsDialog *self = user_data;
-  /* GTK is dropping the window (the parent went away, or the application
-   * shut down). Forget it; our own ref keeps the struct usable until free. */
-  self->window = NULL;
-}
-
-SettingsDialog *settings_dialog_new(GtkWindow *parent,
-                                    const LyrollSettings *current) {
+SettingsDialog *settings_dialog_new(const LyrollSettings *current) {
   g_return_val_if_fail(current != NULL, NULL);
 
   LyrollSettings values = *current;
   (void)settings_clamp(&values);
 
   SettingsDialog *self = g_new0(SettingsDialog, 1);
-
-  self->window = GTK_WINDOW(g_object_ref_sink(gtk_window_new()));
-  gtk_window_set_title(self->window, "Settings");
-  gtk_window_set_modal(self->window, TRUE);
-  gtk_window_set_resizable(self->window, FALSE);
-  /* Closing hides the page; the App reuses it and resets the controls on
-   * every open, so a Cancel really does discard the edits. */
-  gtk_window_set_hide_on_close(self->window, TRUE);
-  if (parent != NULL) {
-    gtk_window_set_transient_for(self->window, parent);
-  }
 
   GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
   gtk_widget_set_margin_top(outer, 16);
@@ -252,6 +277,69 @@ SettingsDialog *settings_dialog_new(GtkWindow *parent,
                  row("Lines shown in the editor", self->editor_lines_spin));
   gtk_box_append(GTK_BOX(outer), editor);
 
+  /* Fullscreen viewer. Its own size and line count: it is read from further
+   * away than the editor is. */
+  GtkWidget *viewer = section(
+      "Fullscreen viewer", "What you see when the lyrics fill the screen.");
+  self->view_font_spin =
+      spin(SETTINGS_VIEW_FONT_MIN, SETTINGS_VIEW_FONT_MAX, 2.0,
+           values.view_font_size, 0);
+  gtk_box_append(GTK_BOX(viewer),
+                 row("Lyric text size (pt)", self->view_font_spin));
+  self->view_lines_spin =
+      spin((double)SETTINGS_VIEW_LINES_MIN, (double)SETTINGS_VIEW_LINES_MAX,
+           1.0, (double)values.view_max_lines, 0);
+  gtk_box_append(GTK_BOX(viewer),
+                 row("Lines on screen", self->view_lines_spin));
+  gtk_box_append(GTK_BOX(outer), viewer);
+
+  /* Playback. */
+  GtkWidget *playback = section(
+      "Playback", "Transport buttons and how the song advances.");
+  self->seek_spin = spin(SETTINGS_SEEK_MIN_MS / 1000.0,
+                         SETTINGS_SEEK_MAX_MS / 1000.0, 1.0,
+                         (double)(values.seek_step_ms / 1000), 0);
+  gtk_box_append(GTK_BOX(playback),
+                 row("Back / forward step (s)", self->seek_spin));
+  self->follow_switch = toggle(values.follow_playhead);
+  gtk_box_append(GTK_BOX(playback),
+                 row("Scroll to follow the song", self->follow_switch));
+  gtk_box_append(GTK_BOX(outer), playback);
+
+  /* Replay. */
+  GtkWidget *replay = section(
+      "Replay", "How the lyrics are revealed while the song is playing.");
+  self->granularity_drop = granularity_dropdown(values.granularity);
+  gtk_box_append(GTK_BOX(replay),
+                 row("Highlight", self->granularity_drop));
+  self->practice_loop_switch = toggle(values.practice_loop);
+  gtk_box_append(GTK_BOX(replay),
+                 row("Loop a few seconds around the playhead",
+                     self->practice_loop_switch));
+  gtk_box_append(GTK_BOX(outer), replay);
+
+  /* Saving. */
+  GtkWidget *saving = section(
+      "Saving", "Autosave writes while you type. Zero turns it off.");
+  self->autosave_spin =
+      spin((double)SETTINGS_AUTOSAVE_MIN_S, (double)SETTINGS_AUTOSAVE_MAX_S,
+           1.0, (double)values.autosave_seconds, 0);
+  gtk_box_append(GTK_BOX(saving),
+                 row("Autosave every (s)", self->autosave_spin));
+  gtk_box_append(GTK_BOX(outer), saving);
+
+  /* Window. */
+  GtkWidget *window_section =
+      section("Window", "The song list on the left can also be dragged.");
+  self->sidebar_spin = spin((double)SETTINGS_SIDEBAR_MIN,
+                            (double)SETTINGS_SIDEBAR_MAX, 10.0,
+                            (double)values.sidebar_width, 0);
+  gtk_box_append(GTK_BOX(window_section),
+                 row("Song list width (px)", self->sidebar_spin));
+  gtk_box_append(GTK_BOX(outer), window_section);
+
+  self->control_count = 12;
+
   /* Footer: the error line, then the buttons. */
   self->error_label = gtk_label_new(NULL);
   gtk_widget_add_css_class(self->error_label, "error");
@@ -263,22 +351,34 @@ SettingsDialog *settings_dialog_new(GtkWindow *parent,
   GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_set_halign(buttons, GTK_ALIGN_END);
   gtk_widget_set_margin_top(buttons, 4);
+  GtkWidget *reset = gtk_button_new_with_label("Reset to defaults");
+  gtk_widget_set_tooltip_text(reset,
+                              "Put every control back to its default value. "
+                              "Nothing is stored until you press Apply.");
+  self->reset_button = reset;
+  gtk_widget_set_hexpand(reset, TRUE);
+  gtk_widget_set_halign(reset, GTK_ALIGN_START);
   GtkWidget *cancel = gtk_button_new_with_label("Cancel");
   GtkWidget *apply = gtk_button_new_with_label("Apply");
   gtk_widget_add_css_class(apply, "suggested-action");
+  gtk_box_append(GTK_BOX(buttons), reset);
   gtk_box_append(GTK_BOX(buttons), cancel);
   gtk_box_append(GTK_BOX(buttons), apply);
   gtk_box_append(GTK_BOX(outer), buttons);
 
-  gtk_window_set_child(GTK_WINDOW(self->window), outer);
-
-  self->destroy_id = g_signal_connect(self->window, "destroy",
-                                      G_CALLBACK(on_window_destroy), self);
+  /* Scrollable so the page still works in a short window and in fullscreen. */
+  self->body = outer;
+  self->scroller = gtk_scrolled_window_new();
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(self->scroller),
+                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(self->scroller), outer);
+  gtk_widget_set_vexpand(self->scroller, TRUE);
 
   g_signal_connect(self->offset_scale, "value-changed",
                    G_CALLBACK(on_offset_changed), self);
   g_signal_connect(self->rate_den, "value-changed",
                    G_CALLBACK(on_rate_changed), self);
+  g_signal_connect(reset, "clicked", G_CALLBACK(on_reset), self);
   g_signal_connect(cancel, "clicked", G_CALLBACK(on_cancel), self);
   g_signal_connect(apply, "clicked", G_CALLBACK(on_apply), self);
 
@@ -289,22 +389,7 @@ void settings_dialog_free(SettingsDialog *self) {
   if (self == NULL) {
     return;
   }
-  if (self->window != NULL) {
-    g_signal_handler_disconnect(self->window, self->destroy_id);
-    self->destroy_id = 0;
-    /* hide_on_close only affects the close request; releasing our ref is
-     * what actually takes the window down. */
-    GtkWindow *window = self->window;
-    self->window = NULL;
-    gtk_window_destroy(window);
-    g_object_unref(window);
-  }
   g_free(self);
-}
-
-GtkWidget *settings_dialog_widget(SettingsDialog *self) {
-  g_return_val_if_fail(self != NULL, NULL);
-  return GTK_WIDGET(self->window);
 }
 
 void settings_dialog_set_apply_callback(SettingsDialog *self,
@@ -314,12 +399,14 @@ void settings_dialog_set_apply_callback(SettingsDialog *self,
   self->apply_data = user_data;
 }
 
-void settings_dialog_present(SettingsDialog *self) {
+void settings_dialog_set_cancel_callback(SettingsDialog *self,
+                                         SettingsCancelFn fn,
+                                         void *user_data) {
   g_return_if_fail(self != NULL);
-  if (self->window != NULL) {
-    gtk_window_present(self->window);
-  }
+  self->cancel_fn = fn;
+  self->cancel_data = user_data;
 }
+
 
 void settings_dialog_set_error(SettingsDialog *self, const char *message) {
   g_return_if_fail(self != NULL);
@@ -340,6 +427,27 @@ LyrollSettings settings_dialog_values(const SettingsDialog *self) {
   values.lyric_max_lines =
       (size_t)lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(
           self->editor_lines_spin)));
+  values.view_font_size =
+      gtk_spin_button_get_value(GTK_SPIN_BUTTON(self->view_font_spin));
+  values.view_max_lines =
+      (size_t)lround(gtk_spin_button_get_value(
+          GTK_SPIN_BUTTON(self->view_lines_spin)));
+  values.sidebar_width =
+      (int)lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(
+          self->sidebar_spin)));
+  values.seek_step_ms =
+      (LyrollTimeMs)lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(
+          self->seek_spin))) * 1000;
+  values.autosave_seconds =
+      (int)lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(
+          self->autosave_spin)));
+  values.granularity = settings_granularity_from_choice(
+      (SettingsGranularityChoice)gtk_drop_down_get_selected(
+          GTK_DROP_DOWN(self->granularity_drop)));
+  values.practice_loop =
+      gtk_switch_get_active(GTK_SWITCH(self->practice_loop_switch));
+  values.follow_playhead =
+      gtk_switch_get_active(GTK_SWITCH(self->follow_switch));
   (void)settings_clamp(&values);
   return values;
 }
@@ -359,4 +467,38 @@ void settings_dialog_set_values(SettingsDialog *self,
                             v.editor_font_size);
   gtk_spin_button_set_value(GTK_SPIN_BUTTON(self->editor_lines_spin),
                             (double)v.lyric_max_lines);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(self->view_font_spin),
+                            v.view_font_size);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(self->view_lines_spin),
+                            (double)v.view_max_lines);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(self->sidebar_spin),
+                            (double)v.sidebar_width);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(self->seek_spin),
+                            (double)(v.seek_step_ms / 1000));
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(self->autosave_spin),
+                            (double)v.autosave_seconds);
+  gtk_drop_down_set_selected(
+      GTK_DROP_DOWN(self->granularity_drop),
+      (guint)settings_granularity_to_choice(v.granularity));
+  gtk_switch_set_active(GTK_SWITCH(self->practice_loop_switch),
+                        v.practice_loop);
+  gtk_switch_set_active(GTK_SWITCH(self->follow_switch), v.follow_playhead);
+}
+
+GtkWidget *settings_dialog_body(SettingsDialog *self) {
+  g_return_val_if_fail(self != NULL, NULL);
+  /* The whole page, scrollbar included. Built embedded, so there is nothing to
+   * take out of a window first. */
+  return self->scroller;
+}
+
+void settings_dialog_reset_defaults(SettingsDialog *self) {
+  g_return_if_fail(self != NULL);
+  const LyrollSettings defaults = settings_defaults();
+  settings_dialog_set_values(self, &defaults);
+}
+
+size_t settings_dialog_control_count(const SettingsDialog *self) {
+  g_return_val_if_fail(self != NULL, 0);
+  return self->control_count;
 }

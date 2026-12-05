@@ -82,6 +82,10 @@ LyricRender *editor_render(Editor *editor);
  * captured, the font size and line count re-layout the stage. */
 void editor_apply_settings(Editor *editor, const LyrollSettings *settings);
 
+/* How far one seek jumps, as chosen in Settings. The shortcut and the two
+ * transport buttons share it so they cannot drift apart. */
+LyrollTimeMs editor_seek_step(const Editor *editor);
+
 /* Point size the lyric stage is using. */
 double editor_font_size(const Editor *editor);
 GtkWidget *editor_position_scale(Editor *editor);

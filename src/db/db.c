@@ -127,6 +127,33 @@ static bool migrate(sqlite3 *h) {
                  " DEFAULT 0");
   }
 
+  if (ok && v < 4) {
+    /* The settings page grew: viewer text size and line count, the song list
+     * width, the transport step, autosave, the replay granularity, and two
+     * behaviour toggles. Each new column carries the value a first-run install
+     * would have, so an existing database keeps its current behaviour. */
+    ok = exec(h, "ALTER TABLE settings ADD COLUMN view_font_size REAL"
+                 " NOT NULL DEFAULT " G_STRINGIFY(SETTINGS_DEFAULT_VIEW_FONT));
+    ok = ok && exec(h, "ALTER TABLE settings ADD COLUMN view_max_lines INTEGER"
+                       " NOT NULL DEFAULT "
+                       G_STRINGIFY(SETTINGS_DEFAULT_VIEW_LINES));
+    ok = ok && exec(h, "ALTER TABLE settings ADD COLUMN sidebar_width INTEGER"
+                       " NOT NULL DEFAULT "
+                       G_STRINGIFY(SETTINGS_DEFAULT_SIDEBAR));
+    ok = ok && exec(h, "ALTER TABLE settings ADD COLUMN seek_step_ms INTEGER"
+                       " NOT NULL DEFAULT "
+                       G_STRINGIFY(SETTINGS_DEFAULT_SEEK_MS));
+    ok = ok && exec(h, "ALTER TABLE settings ADD COLUMN autosave_seconds"
+                       " INTEGER NOT NULL DEFAULT "
+                       G_STRINGIFY(SETTINGS_DEFAULT_AUTOSAVE_S));
+    ok = ok && exec(h, "ALTER TABLE settings ADD COLUMN granularity INTEGER"
+                       " NOT NULL DEFAULT 0");
+    ok = ok && exec(h, "ALTER TABLE settings ADD COLUMN practice_loop INTEGER"
+                       " NOT NULL DEFAULT 0");
+    ok = ok && exec(h, "ALTER TABLE settings ADD COLUMN follow_playhead"
+                       " INTEGER NOT NULL DEFAULT 1");
+  }
+
   ok = ok && exec(h, "PRAGMA user_version = " G_STRINGIFY(DB_SCHEMA_VERSION));
   if (!ok) {
     exec(h, "ROLLBACK");
@@ -458,7 +485,10 @@ bool db_load_settings(Db *db, LyrollSettings *out) {
 
   sqlite3_stmt *st =
       prepare(db->h, "SELECT timing_offset_ms, lyric_max_lines,"
-                     " editor_font_size, default_rate"
+                     " editor_font_size, default_rate, view_font_size,"
+                     " view_max_lines, sidebar_width, seek_step_ms,"
+                     " autosave_seconds, granularity, practice_loop,"
+                     " follow_playhead"
                      " FROM settings WHERE id = 1");
   if (st == NULL) {
     return false;
@@ -471,6 +501,14 @@ bool db_load_settings(Db *db, LyrollSettings *out) {
     s.lyric_max_lines = (size_t)sqlite3_column_int64(st, 1);
     s.editor_font_size = sqlite3_column_double(st, 2);
     s.default_rate = sqlite3_column_double(st, 3);
+    s.view_font_size = sqlite3_column_double(st, 4);
+    s.view_max_lines = (size_t)sqlite3_column_int64(st, 5);
+    s.sidebar_width = (int)sqlite3_column_int64(st, 6);
+    s.seek_step_ms = sqlite3_column_int64(st, 7);
+    s.autosave_seconds = (int)sqlite3_column_int64(st, 8);
+    s.granularity = (LyrollGranularity)sqlite3_column_int64(st, 9);
+    s.practice_loop = sqlite3_column_int64(st, 10) != 0;
+    s.follow_playhead = sqlite3_column_int64(st, 11) != 0;
   } else if (rc != SQLITE_DONE) {
     sqlite3_finalize(st);
     return false;
@@ -490,13 +528,24 @@ bool db_save_settings(Db *db, const LyrollSettings *settings) {
 
   sqlite3_stmt *st =
       prepare(db->h, "INSERT INTO settings (id, timing_offset_ms,"
-                     " lyric_max_lines, editor_font_size, default_rate)"
-                     " VALUES (1, ?, ?, ?, ?)"
+                     " lyric_max_lines, editor_font_size, default_rate,"
+                     " view_font_size, view_max_lines, sidebar_width,"
+                     " seek_step_ms, autosave_seconds, granularity,"
+                     " practice_loop, follow_playhead)"
+                     " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                      " ON CONFLICT(id) DO UPDATE SET"
                      " timing_offset_ms = excluded.timing_offset_ms,"
                      " lyric_max_lines = excluded.lyric_max_lines,"
                      " editor_font_size = excluded.editor_font_size,"
-                     " default_rate = excluded.default_rate");
+                     " default_rate = excluded.default_rate,"
+                     " view_font_size = excluded.view_font_size,"
+                     " view_max_lines = excluded.view_max_lines,"
+                     " sidebar_width = excluded.sidebar_width,"
+                     " seek_step_ms = excluded.seek_step_ms,"
+                     " autosave_seconds = excluded.autosave_seconds,"
+                     " granularity = excluded.granularity,"
+                     " practice_loop = excluded.practice_loop,"
+                     " follow_playhead = excluded.follow_playhead");
   if (st == NULL) {
     return false;
   }
@@ -505,7 +554,17 @@ bool db_save_settings(Db *db, const LyrollSettings *settings) {
             sqlite3_bind_int64(st, 2, (sqlite3_int64)s.lyric_max_lines) ==
                 SQLITE_OK &&
             sqlite3_bind_double(st, 3, s.editor_font_size) == SQLITE_OK &&
-            sqlite3_bind_double(st, 4, s.default_rate) == SQLITE_OK;
+            sqlite3_bind_double(st, 4, s.default_rate) == SQLITE_OK &&
+            sqlite3_bind_double(st, 5, s.view_font_size) == SQLITE_OK &&
+            sqlite3_bind_int64(st, 6, (sqlite3_int64)s.view_max_lines) ==
+                SQLITE_OK &&
+            sqlite3_bind_int64(st, 7, s.sidebar_width) == SQLITE_OK &&
+            sqlite3_bind_int64(st, 8, s.seek_step_ms) == SQLITE_OK &&
+            sqlite3_bind_int64(st, 9, s.autosave_seconds) == SQLITE_OK &&
+            sqlite3_bind_int64(st, 10, (sqlite3_int64)s.granularity) ==
+                SQLITE_OK &&
+            sqlite3_bind_int64(st, 11, s.practice_loop ? 1 : 0) == SQLITE_OK &&
+            sqlite3_bind_int64(st, 12, s.follow_playhead ? 1 : 0) == SQLITE_OK;
   if (ok) {
     ok = sqlite3_step(st) == SQLITE_DONE;
   }

@@ -201,6 +201,41 @@ static void test_scrolls_to_current_line(void) {
   lb_free(&lb);
 }
 
+/* follow_playhead on slides the window one line at a time; off keeps the page
+ * still and jumps a whole screen once the current line would fall off it. */
+static void test_follow_playhead_off_pages(void) {
+  LyricBuffer lb;
+  build(&lb, "a\nb\nc\nd\ne\nf");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricView view;
+  LyricViewParams p = lyric_view_default_params();
+  p.max_lines = 3;
+
+  /* 'd' is current (line 3) with three lines visible. */
+  p.follow_playhead = true;
+  assert(lyric_view_build(&lb, utf8, 700, &p, &view));
+  assert(view.first_line == 1);
+  assert(view.lines[0].start_byte == 2); /* 'b' */
+  lyric_view_clear(&view);
+
+  p.follow_playhead = false;
+  assert(lyric_view_build(&lb, utf8, 700, &p, &view));
+  assert(view.first_line == 3);          /* next screen, not one line down */
+  assert(view.lines[0].start_byte == 6); /* 'd' */
+  assert(view.line_count == 3);
+  lyric_view_clear(&view);
+
+  /* Still inside the same screen, nothing moves. */
+  p.max_lines = 4;
+  assert(lyric_view_build(&lb, utf8, 700, &p, &view));
+  assert(view.first_line == 0);
+  lyric_view_clear(&view);
+
+  free(utf8);
+  lb_free(&lb);
+}
+
 static void test_reveal_only_hides_future_lines(void) {
   LyricBuffer lb;
   build(&lb, "abc\ndef\nghi\njkl");
@@ -435,6 +470,7 @@ int main(void) {
   test_word_highlight_does_not_duplicate_suffix();
   test_word_separators_are_not_highlighted();
   test_scrolls_to_current_line();
+  test_follow_playhead_off_pages();
   test_reveal_only_hides_future_lines();
   test_coroll_with_reveal_only();
   test_caret_crosses_line_break();
