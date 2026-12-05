@@ -106,6 +106,9 @@ executable(
   dependencies: [gtk, glib],
   link_with: [core, render_lib, timing, settings_lib, db_lib, library_lib,
               audio_lib, ui_lib],
+  # Dynamic symbols make the crash handler's backtrace readable instead of a
+  # list of bare addresses.
+  link_args: ['-rdynamic'],
 )
 
 # Developer tools (not installed, not tests).
