@@ -7,13 +7,8 @@ void coroll_free(CoRoll *cr) {
   if (cr == NULL) {
     return;
   }
-  for (size_t i = 0; i < cr->line_count; i++) {
-    free(cr->lines[i].text);
-  }
-  free(cr->lines);
-  free(cr->char_line);
-  free(cr->origin);
-  lb_free(&cr->buffer);
+  free(cr->chars);
+  lb_free(&cr->text);
   memset(cr, 0, sizeof *cr);
 }
 
@@ -22,185 +17,148 @@ bool coroll_begin(CoRoll *cr, const Lrc *lrc) {
     return false;
   }
   memset(cr, 0, sizeof *cr);
-  lb_init(&cr->buffer);
+  lb_init(&cr->text);
 
-  cr->line_count = lrc->len;
-  cr->lines = calloc(lrc->len, sizeof *cr->lines);
-  if (cr->lines == NULL) {
+  /* The text is fixed by the file: the line's own time never matters, only the
+   * words. Times are all zero here because nobody has typed anything yet. */
+  if (!lrc_to_buffer(lrc, NULL, &cr->text)) {
     coroll_free(cr);
     return false;
   }
-  for (size_t i = 0; i < lrc->len; i++) {
-    const size_t n = strlen(lrc->lines[i].text);
-    cr->lines[i].text = malloc(n + 1);
-    if (cr->lines[i].text == NULL) {
+  if (cr->text.len == 0) {
+    coroll_free(cr);
+    return false;
+  }
+
+  cr->chars = calloc(cr->text.len, sizeof *cr->chars);
+  if (cr->chars == NULL) {
+    coroll_free(cr);
+    return false;
+  }
+  return true;
+}
+
+bool coroll_begin_text(CoRoll *cr, const LyricBuffer *text) {
+  if (cr == NULL || text == NULL || text->len == 0) {
+    return false;
+  }
+  memset(cr, 0, sizeof *cr);
+  lb_init(&cr->text);
+  for (size_t i = 0; i < text->len; i++) {
+    /* Only the words matter; whatever timing the buffer carried is dropped. */
+    if (!lb_push(&cr->text, text->items[i].codepoint, 0)) {
       coroll_free(cr);
       return false;
     }
-    memcpy(cr->lines[i].text, lrc->lines[i].text, n + 1);
-    cr->lines[i].time_ms = lrc->lines[i].time_ms;
   }
-
-  cr->char_count = lrc_char_count(lrc);
-  const size_t slots = cr->char_count == 0 ? 1 : cr->char_count;
-  cr->char_line = calloc(slots, sizeof *cr->char_line);
-  cr->origin = calloc(slots, sizeof *cr->origin);
-  if (cr->char_line == NULL || cr->origin == NULL) {
-    coroll_free(cr);
-    return false;
-  }
-
-  /* Map each character to the line it belongs to, counting code points the
-   * same way lrc_char_count() does. The '\n' between lines belongs to the
-   * line above it, so it lands with that line. */
-  size_t idx = 0;
-  for (size_t i = 0; i < cr->line_count; i++) {
-    for (const char *p = cr->lines[i].text; *p != '\0'; p++) {
-      if (((unsigned char)*p & 0xC0) != 0x80) {
-        cr->char_line[idx++] = i;
-      }
-    }
-    if (i + 1 < cr->line_count) {
-      cr->char_line[idx++] = i;
-    }
-  }
-
-  /* Time the text at its anchors so the renderer has something sensible to
-   * draw if the take is abandoned before it starts. */
-  if (!lrc_to_buffer(lrc, NULL, &cr->buffer)) {
+  cr->chars = calloc(cr->text.len, sizeof *cr->chars);
+  if (cr->chars == NULL) {
     coroll_free(cr);
     return false;
   }
   return true;
 }
 
-static LyrollTimeMs line_time(const CoRoll *cr, size_t line) {
-  return cr->lines[line].time_ms;
-}
-
-/* A character's window runs from its line's stamp to the next line's stamp.
- * The last line has no next stamp, so its window is open-ended: it stays
- * performable until the caller ends the take. */
-static LyrollTimeMs char_window_start(const CoRoll *cr, size_t index) {
-  if (index >= cr->char_count) {
-    return 0;
-  }
-  return line_time(cr, cr->char_line[index]);
-}
-
-static bool char_has_window_end(const CoRoll *cr, size_t index) {
-  if (index >= cr->char_count) {
+bool coroll_press(CoRoll *cr, LyrollTimeMs now_ms) {
+  if (cr == NULL || cr->complete || cr->cursor >= cr->text.len) {
     return false;
   }
-  return cr->char_line[index] + 1 < cr->line_count;
-}
-
-static LyrollTimeMs char_window_end(const CoRoll *cr, size_t index) {
-  const size_t line = cr->char_line[index];
-  return line_time(cr, line + 1);
-}
-
-/* Where to put a character nobody pressed for: the moment its window closes,
- * but never before it opens (two lines can share a stamp). */
-static LyrollTimeMs fill_time(const CoRoll *cr, size_t index,
-                              LyrollTimeMs end_ms) {
-  const LyrollTimeMs open = char_window_start(cr, index);
-  const LyrollTimeMs close =
-      char_has_window_end(cr, index) ? char_window_end(cr, index) : end_ms;
-  return close > open ? close : open;
-}
-
-bool coroll_advance(CoRoll *cr, LyrollTimeMs now_ms) {
-  if (cr == NULL || cr->complete) {
-    return false;
-  }
-  bool changed = false;
-  while (cr->cursor < cr->char_count) {
-    const size_t idx = cr->cursor;
-    /* Only the last line has no following stamp. Its window is open-ended, so
-     * it stays performable until the caller ends the take. */
-    if (!char_has_window_end(cr, idx)) {
-      break;
-    }
-    /* Two lines can share a stamp. The window is then empty, and its letters
-     * are performable only at that exact moment; they are never auto-filled,
-     * because that would skip text the user could still have pressed. */
-    if (char_window_end(cr, idx) <= char_window_start(cr, idx)) {
-      break;
-    }
-    if (now_ms < char_window_end(cr, idx)) {
-      break; /* this character's window is still open */
-    }
-    const LyrollTimeMs at = fill_time(cr, idx, now_ms);
-    cr->buffer.items[idx].corrected_time_ms = at;
-    cr->buffer.items[idx].raw_time_ms = at;
-    cr->origin[idx] = COROLL_FILLED;
-    cr->cursor++;
-    changed = true;
-  }
-  if (cr->cursor >= cr->char_count) {
-    cr->complete = true;
-  }
-  return changed;
-}
-
-bool coroll_finish(CoRoll *cr, LyrollTimeMs end_ms) {
-  if (cr == NULL || cr->complete) {
-    return false;
-  }
-  bool changed = false;
-  while (cr->cursor < cr->char_count) {
-    const size_t idx = cr->cursor;
-    const LyrollTimeMs at = fill_time(cr, idx, end_ms);
-    cr->buffer.items[idx].corrected_time_ms = at;
-    cr->buffer.items[idx].raw_time_ms = at;
-    cr->origin[idx] = COROLL_FILLED;
-    cr->cursor++;
-    changed = true;
-  }
-  cr->complete = true;
-  return changed;
-}
-
-bool coroll_press(CoRoll *cr, LyrollTimeMs now_ms, CoRollPress *revealed) {
-  if (cr == NULL || cr->complete || cr->cursor >= cr->char_count) {
-    return false;
-  }
-
-  /* Catch up first. A late press must not place a character in a window that
-   * already closed; those are filled in and the press applies to the next
-   * one, so pressing never drags old text forward. */
-  (void)coroll_advance(cr, now_ms);
-  if (cr->complete || cr->cursor >= cr->char_count) {
-    return false;
-  }
-
-  const size_t idx = cr->cursor;
-  if (now_ms < char_window_start(cr, idx)) {
-    return false; /* the line has not arrived yet */
-  }
-
-  cr->buffer.items[idx].corrected_time_ms = now_ms;
-  cr->buffer.items[idx].raw_time_ms = now_ms;
-  cr->origin[idx] = COROLL_PRESSED;
+  cr->chars[cr->cursor].time_ms = now_ms;
+  cr->chars[cr->cursor].placed = true;
   cr->cursor++;
-
-  if (revealed != NULL) {
-    revealed->index = idx;
-    revealed->line = cr->char_line[idx];
-    revealed->time_ms = now_ms;
-  }
-  if (cr->cursor >= cr->char_count) {
+  cr->last_ms = now_ms;
+  if (cr->cursor >= cr->text.len) {
     cr->complete = true;
   }
   return true;
 }
 
-LyrollTimeMs coroll_next_opens_at(const CoRoll *cr) {
-  if (cr == NULL || cr->cursor >= cr->char_count) {
+bool coroll_backspace(CoRoll *cr) {
+  if (cr == NULL || cr->cursor == 0) {
+    return false;
+  }
+  cr->cursor--;
+  cr->chars[cr->cursor].placed = false;
+  cr->chars[cr->cursor].time_ms = 0;
+  cr->complete = false;
+  return true;
+}
+
+bool coroll_tick(CoRoll *cr, LyrollTimeMs now_ms) {
+  if (cr == NULL) {
+    return false;
+  }
+  if (now_ms > cr->last_ms) {
+    cr->last_ms = now_ms;
+  }
+  return cr->complete;
+}
+
+void coroll_finish(CoRoll *cr, LyrollTimeMs end_ms) {
+  if (cr == NULL) {
+    return;
+  }
+  /* Everything left collapses to the end. Typed characters are untouched, so
+   * a take that ran ahead of the audio keeps its real times. */
+  for (size_t i = cr->cursor; i < cr->text.len; i++) {
+    cr->chars[i].time_ms = end_ms;
+    cr->chars[i].placed = true;
+  }
+  cr->cursor = cr->text.len;
+  cr->complete = true;
+}
+
+/* Number of codepoints in `text` before byte `byte`, so a byte offset can be
+ * compared with the character cursor. */
+static size_t chars_before(const LyricBuffer *lb, size_t byte) {
+  size_t chars = 0;
+  size_t seen = 0;
+  for (size_t i = 0; i < lb->len; i++) {
+    if (seen >= byte) {
+      break;
+    }
+    /* The byte length of this codepoint in UTF-8. */
+    const uint32_t cp = lb->items[i].codepoint;
+    size_t len = 1;
+    if (cp >= 0x80) {
+      len = 2;
+    }
+    if (cp >= 0x800) {
+      len = 3;
+    }
+    if (cp >= 0x10000) {
+      len = 4;
+    }
+    seen += len;
+    chars++;
+  }
+  return chars;
+}
+
+size_t coroll_line_of_cursor(const CoRoll *cr) {
+  if (cr == NULL) {
+    return 1;
+  }
+  size_t line = 1;
+  for (size_t i = 0; i < cr->cursor && i < cr->text.len; i++) {
+    if (cr->text.items[i].codepoint == '\n') {
+      line++;
+    }
+  }
+  return line;
+}
+
+size_t coroll_line_count(const CoRoll *cr) {
+  if (cr == NULL || cr->text.len == 0) {
     return 0;
   }
-  return char_window_start(cr, cr->cursor);
+  size_t lines = 1;
+  for (size_t i = 0; i < cr->text.len; i++) {
+    if (cr->text.items[i].codepoint == '\n') {
+      lines++;
+    }
+  }
+  return lines;
 }
 
 bool coroll_result(const CoRoll *cr, LyricBuffer *out) {
@@ -208,28 +166,20 @@ bool coroll_result(const CoRoll *cr, LyricBuffer *out) {
     return false;
   }
   lb_clear(out);
-  for (size_t i = 0; i < cr->buffer.len; i++) {
-    const TypedChar *c = &cr->buffer.items[i];
-    if (!lb_push_full(out, c->codepoint, c->raw_time_ms,
-                      c->corrected_time_ms)) {
+  for (size_t i = 0; i < cr->cursor; i++) {
+    const LyrollTimeMs t = cr->chars[i].placed ? cr->chars[i].time_ms : 0;
+    if (!lb_push_full(out, cr->text.items[i].codepoint, t, t)) {
       lb_clear(out);
       return false;
     }
   }
+  out->coroll = true;
   return true;
 }
 
-CoRollTally coroll_tally(const CoRoll *cr) {
-  CoRollTally t = {0, 0};
-  if (cr == NULL) {
-    return t;
-  }
-  for (size_t i = 0; i < cr->cursor; i++) {
-    if (cr->origin[i] == COROLL_PRESSED) {
-      t.pressed++;
-    } else if (cr->origin[i] == COROLL_FILLED) {
-      t.filled++;
-    }
-  }
-  return t;
+/* Kept out of the public header: the byte/character mapping above is only
+ * needed internally, but keeping the symbol referenced avoids a dead-code
+ * warning in builds that inline everything else. */
+size_t coroll_chars_before(const LyricBuffer *lb, size_t byte) {
+  return chars_before(lb, byte);
 }

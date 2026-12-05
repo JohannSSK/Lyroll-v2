@@ -123,6 +123,19 @@ const char *editor_last_error(const Editor *editor);
  * focus explicitly or every key press goes nowhere. */
 void editor_focus_text(Editor *editor);
 
+/* True once every character of the take has been typed. */
+bool editor_coroll_complete(const Editor *editor);
+
+/* How many characters of the .lrc have been typed, and the typed prefix as
+ * UTF-8 (caller frees). The screen shows the whole ghost text; these are what
+ * a take has actually produced so far. */
+size_t editor_coroll_typed_count(const Editor *editor);
+bool editor_coroll_typed_text(const Editor *editor, char **out);
+
+/* Un-type the last character. A wrong key is a correction, not a time, so
+ * Backspace works in a take and also after it is complete. */
+bool editor_coroll_backspace(Editor *editor);
+
 /* End the take now: everything still pending is placed at or before the end
  * of the song, and the result becomes savable. Returns false when there is no
  * take or it was already complete. */

@@ -182,6 +182,7 @@ bool lyric_view_build(const LyricBuffer *lb, const char *utf8,
    * so each character is revealed on its own merit and the highlight is the
    * character most recently due. */
   const size_t revealed = lb_visible_count_any(lb, t_ms, lb->len);
+  view->revealed_chars = revealed;
   view->complete = (revealed == lb->len);
   if (lb->coroll) {
     view->revealed.start_byte = 0;

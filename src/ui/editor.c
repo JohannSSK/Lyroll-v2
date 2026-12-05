@@ -171,21 +171,23 @@ void editor_sync_status(Editor *self) {
     } else if (self->last_error[0] != '\0') {
       text = g_strdup(self->last_error);
     } else if (self->take != NULL) {
-      const CoRollTally tally = coroll_tally(self->take);
-      const size_t placed = self->take->cursor;
+      const size_t typed = self->take->cursor;
+      const size_t total = self->take->text.len;
       if (self->take->complete) {
         text = g_strdup_printf(
-            "Take complete · %zu pressed, %zu filled in · Save keeps it",
-            tally.pressed, tally.filled);
-      } else if (placed == 0) {
+            "CoRoll · line %zu of %zu · all %zu typed · Save keeps it",
+            coroll_line_of_cursor(self->take),
+            coroll_line_count(self->take), total);
+      } else if (typed == 0) {
         text = g_strdup(playing
-                            ? "CoRoll — press any key as each word arrives."
-                            : "CoRoll — press Play, then hit any key in time "
-                              "with the words.");
+                            ? "CoRoll — type the words at your own pace."
+                            : "CoRoll — press Play for the song, or just "
+                              "type.");
       } else {
         text = g_strdup_printf(
-            "CoRoll %zu / %zu placed · %zu by you · press any key",
-            placed, self->take->char_count, tally.pressed);
+            "CoRoll · line %zu of %zu · %zu / %zu typed",
+            coroll_line_of_cursor(self->take),
+            coroll_line_count(self->take), typed, total);
       }
     } else if (self->coroll_mode) {
       const char *name = self->lrc_name != NULL ? self->lrc_name : "an .lrc";
@@ -474,15 +476,31 @@ static void coroll_push(Editor *self) {
   if (self->take == NULL) {
     return;
   }
-  LyricBuffer fresh;
-  lb_init(&fresh);
-  if (!coroll_result(self->take, &fresh)) {
-    lb_free(&fresh);
-    return;
+  /* What is drawn is the full .lrc text as ghost text, so the user can see
+   * what to type; the renderer paints the typed characters over it. What is
+   * stored is only the typed prefix, built on save. */
+  LyricBuffer ghost;
+  lb_init(&ghost);
+  size_t i = 0;
+  for (; i < self->take->text.len; i++) {
+    if (!lb_push(&ghost, self->take->text.items[i].codepoint, 0)) {
+      lb_free(&ghost);
+      return;
+    }
   }
-  fresh.coroll = true;
+  ghost.coroll = true;
+  /* The renderer counts how much to paint over the ghost by time, but a take
+   * has no useful times on screen: what it should paint over is exactly what
+   * has been typed. Stamp the typed prefix at time 0 and leave the rest
+   * unreachable, so `revealed_chars` follows the cursor. */
+  for (i = 0; i < self->take->cursor && i < ghost.len; i++) {
+    ghost.items[i].corrected_time_ms = 0;
+  }
+  for (; i < ghost.len; i++) {
+    ghost.items[i].corrected_time_ms = INT64_MAX;
+  }
   lb_free(&self->buffer);
-  self->buffer = fresh;
+  self->buffer = ghost;
   push_render_buffer(self);
 }
 
@@ -554,7 +572,7 @@ bool editor_coroll_key(Editor *self) {
     return false;
   }
   const LyrollTimeMs now = audio_song_ms(self->audio);
-  if (!coroll_press(self->take, now, NULL)) {
+  if (!coroll_press(self->take, now)) {
     return false;
   }
   coroll_push(self);
@@ -562,15 +580,28 @@ bool editor_coroll_key(Editor *self) {
   mark_dirty(self);
   editor_sync_status(self);
   if (self->take->complete) {
-    /* Finishing the text is the end of the take: stop the song so the user
-     * sees that nothing more is expected. */
+    /* The last character is in: that is the whole take. Stop the song so the
+     * user can see nothing more is expected, and keep the real end time. */
     (void)audio_pause(self->audio);
-    g_strlcpy(self->last_error,
-              "Take complete — press Save to keep it, or Play to take it "
-              "again.",
-              sizeof self->last_error);
-    editor_sync_status(self);
+    coroll_finish(self->take, now);
+    coroll_push(self);
   }
+  return true;
+}
+
+/* Backspace inside a take un-types the last character, so a wrong key is not
+ * permanent. It is a correction, not a time. */
+bool editor_coroll_backspace(Editor *self) {
+  if (self == NULL || self->take == NULL) {
+    return false;
+  }
+  if (!coroll_backspace(self->take)) {
+    return false;
+  }
+  coroll_push(self);
+  self->dirty = true;
+  mark_dirty(self);
+  editor_sync_status(self);
   return true;
 }
 
@@ -579,14 +610,43 @@ bool editor_coroll_tick(Editor *self) {
     return false;
   }
   const LyrollTimeMs now = audio_song_ms(self->audio);
-  bool changed = coroll_advance(self->take, now);
-  if (!changed && !self->take->complete) {
+  const bool was_complete = self->take->complete;
+  (void)coroll_tick(self->take, now);
+  if (self->take->complete == was_complete) {
     return false;
   }
   coroll_push(self);
   self->dirty = true;
   mark_dirty(self);
   return true;
+}
+
+bool editor_coroll_complete(const Editor *self) {
+  return self != NULL && self->take != NULL && self->take->complete;
+}
+
+size_t editor_coroll_typed_count(const Editor *self) {
+  if (self == NULL || self->take == NULL) {
+    return 0;
+  }
+  return self->take->cursor;
+}
+
+bool editor_coroll_typed_text(const Editor *self, char **out) {
+  g_return_val_if_fail(out != NULL, false);
+  *out = NULL;
+  if (self == NULL || self->take == NULL) {
+    return false;
+  }
+  LyricBuffer typed;
+  lb_init(&typed);
+  if (!coroll_result(self->take, &typed)) {
+    lb_free(&typed);
+    return false;
+  }
+  *out = lb_to_utf8(&typed);
+  lb_free(&typed);
+  return *out != NULL;
 }
 
 void editor_focus_text(Editor *self) {
@@ -602,9 +662,7 @@ bool editor_coroll_finish(Editor *self) {
   }
   const LyrollTimeMs end = self->duration_ms > 0 ? self->duration_ms
                                                  : audio_song_ms(self->audio);
-  if (!coroll_finish(self->take, end)) {
-    return false;
-  }
+  coroll_finish(self->take, end);
   coroll_push(self);
   self->buffer.coroll = true;
   self->dirty = true;
@@ -618,36 +676,21 @@ void editor_coroll_restart(Editor *self) {
   if (self->take == NULL) {
     return;
   }
-  /* Keep the text but drop every timing decision, so the take can be
-   * performed again. The line table is copied out because coroll_begin()
-   * replaces the take's contents. */
-  Lrc lrc;
-  lrc_init(&lrc);
-  const size_t n = self->take->line_count;
-  bool ok = n > 0;
-  if (ok) {
-    lrc.lines = g_new0(LrcLine, n);
-    lrc.len = n;
-    lrc.cap = n;
-    for (size_t i = 0; i < n; i++) {
-      lrc.lines[i].text = g_strdup(self->take->lines[i].text);
-      lrc.lines[i].time_ms = self->take->lines[i].time_ms;
-    }
-  }
-  if (ok) {
-    ok = coroll_begin(self->take, &lrc);
-  }
-  lrc_free(&lrc);
+  /* Keep the words but drop every time, so the take can be typed again. The
+   * text is rebuilt from the take's own buffer, which is exactly the .lrc. */
+  CoRoll fresh;
+  bool ok = coroll_begin_text(&fresh, &self->take->text);
   if (!ok) {
     editor_coroll_stop(self);
     return;
   }
+  coroll_free(self->take);
+  *self->take = fresh;
   coroll_push(self);
   self->buffer.coroll = true;
   self->dirty = true;
   mark_dirty(self);
   self->last_error[0] = '\0';
-  editor_set_rate(self, self->default_rate);
   editor_sync_status(self);
 }
 
@@ -697,16 +740,20 @@ bool editor_save(Editor *self) {
   if (!self->dirty) {
     return true;
   }
-  /* A take in progress is not a result: the characters past the cursor still
-   * carry their line's anchor time, so saving now would store a half-performed
-   * line as if it had been sung. Only a finished take is persisted. */
-  if (self->take != NULL && !self->take->complete) {
-    if (self->save_label != NULL) {
-      gtk_label_set_text(GTK_LABEL(self->save_label), "take in progress");
+  /* What is stored is the typed prefix, not the ghost text on screen. */
+  LyricBuffer stored;
+  lb_init(&stored);
+  const LyricBuffer *to_store = &self->buffer;
+  if (self->take != NULL) {
+    if (!coroll_result(self->take, &stored)) {
+      lb_free(&stored);
+      return false;
     }
-    return false;
+    to_store = &stored;
   }
-  if (!db_save_letters(self->db, self->song_id, &self->buffer)) {
+  const bool ok = db_save_letters(self->db, self->song_id, to_store);
+  lb_free(&stored);
+  if (!ok) {
     if (self->save_label != NULL) {
       gtk_label_set_text(GTK_LABEL(self->save_label), "save failed");
     }
@@ -816,12 +863,19 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller,
   if ((state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK)) != 0) {
     return GDK_EVENT_PROPAGATE;
   }
-  /* In CoRoll the words are fixed: any key, in any order, just says "this
-   * character happens now". Modifier-only and dead keys are ignored so a
-   * stray Shift does not eat a letter. */
+  /* In CoRoll the text is fixed and any key means "this character, now". The
+   * key itself does not matter, so a wrong letter is harmless, but Enter is
+   * part of the text and is accepted like any other key. Backspace takes the
+   * last one back. Modifier-only and dead keys are ignored so a stray Shift
+   * does not eat a character. */
   if (editor_coroll_active(self)) {
+    if (keyval == GDK_KEY_BackSpace) {
+      (void)editor_coroll_backspace(self);
+      return GDK_EVENT_STOP;
+    }
     const gunichar cp = gdk_keyval_to_unicode(keyval);
-    if (cp == 0 && keyval != GDK_KEY_space && keyval != GDK_KEY_Return) {
+    if (cp == 0 && keyval != GDK_KEY_space && keyval != GDK_KEY_Return &&
+        keyval != GDK_KEY_KP_Enter) {
       return GDK_EVENT_PROPAGATE;
     }
     (void)editor_coroll_key(self);

@@ -532,7 +532,6 @@ static void test_coroll_take(void) {
   assert(db_get_song(db, song_id, &song) == DB_OK);
   assert(!song.coroll);
 
-  /* A tiny .lrc whose lines fall inside the test wav. */
   char *lrc_path = g_build_filename(dir, "take.lrc", NULL);
   FILE *f = fopen(lrc_path, "wb");
   assert(f != NULL);
@@ -553,59 +552,91 @@ static void test_coroll_take(void) {
   assert(editor_is_coroll(ed));
   assert(editor_coroll_active(ed));
 
-  /* The whole text is there from the start, at its anchor times. */
+  /* A typing test: the whole .lrc text is on screen from the start, as ghost
+   * text, and nothing has been typed yet. */
   const LyricBuffer *lb = editor_buffer(ed);
   char *text = lb_to_utf8(lb);
   assert(strcmp(text, "hold the line\nand then let go") == 0);
   free(text);
   assert(lb->coroll);
-  /* The first line is stamped at 500 ms, so at t=0 nothing is due yet even
-   * though the whole text is present. */
-  assert(lb_visible_count(lb, 0) == 0);
+  /* The whole text is what gets drawn, so the user can see what to type. */
+  assert(lb->len == strlen("hold the line\nand then let go"));
 
-  /* A press before the first stamp is ignored: the text must not arrive
-   * early, and nothing moves off its anchor. */
-  assert(!editor_coroll_key(ed));
-  const LyricBuffer *after = editor_buffer(ed);
-  assert(after->items[0].corrected_time_ms == 500);
-
-  /* Seek to just inside line 1 and press a run of keys. */
-  assert(audio_seek_ms(audio, 600));
-  g_usleep(120 * 1000);
-  while (g_main_context_iteration(NULL, FALSE)) {
-  }
-
-  int placed = 0;
-  for (int i = 0; i < 40; i++) {
-    if (editor_coroll_key(ed)) {
-      placed++;
-    }
-    g_usleep(20 * 1000);
-    (void)editor_coroll_tick(ed);
-    while (g_main_context_iteration(NULL, FALSE)) {
-    }
-  }
-  assert(placed > 0);
-
-  /* Whatever was placed, the text never changed. */
+  /* The song has not started; a press still lands. That is the whole point:
+   * you type at your own pace, whenever you like. */
+  assert(editor_coroll_key(ed));
+  /* The screen still shows the whole ghost text; what changed is the take. */
   lb = editor_buffer(ed);
   text = lb_to_utf8(lb);
   assert(strcmp(text, "hold the line\nand then let go") == 0);
   free(text);
+  assert(editor_coroll_typed_count(ed) == 1);
 
-  /* Every placed character is at or after its line's stamp. */
-  lb = editor_buffer(ed);
-  for (size_t i = 0; i < lb->len && i < 13; i++) {
-    assert(lb->items[i].corrected_time_ms >= 500);
+  /* Type a run of characters with the song stopped. */
+  for (int i = 0; i < 12; i++) {
+    assert(editor_coroll_key(ed));
   }
+  assert(editor_coroll_typed_count(ed) == 13);
 
-  /* Restart clears the timing but keeps the words. */
+  /* "hold the line" is 13 characters, so the next press is the Enter between
+   * the lines: it is part of the text and lands like any other character. */
+  assert(editor_coroll_key(ed)); /* the Enter */
+  assert(editor_coroll_typed_count(ed) == 14);
+
+  /* What has been typed so far is exactly the file's first characters. */
+  char *typed = NULL;
+  assert(editor_coroll_typed_text(ed, &typed));
+  assert(strcmp(typed, "hold the line\n") == 0);
+  free(typed);
+
+  /* Backspace takes the Enter back, so a wrong press is not permanent. */
+  assert(editor_coroll_backspace(ed));
+  assert(editor_coroll_typed_count(ed) == 13);
+  assert(editor_coroll_typed_text(ed, &typed));
+  assert(strcmp(typed, "hold the line") == 0);
+  free(typed);
+  assert(editor_coroll_key(ed)); /* put the Enter back */
+
+  /* The text can never be anything but the .lrc's. The press that types the
+   * last character reports false because the take is over, not because the
+   * key was refused. */
+  while (!editor_coroll_complete(ed)) {
+    if (!editor_coroll_key(ed)) {
+      assert(editor_coroll_typed_count(ed) == 29);
+      break;
+    }
+  }
+  assert(editor_coroll_complete(ed));
+  assert(editor_coroll_typed_count(ed) == 29);
+  assert(editor_coroll_typed_text(ed, &typed));
+  assert(strcmp(typed, "hold the line\nand then let go") == 0);
+  free(typed);
+  /* The take is still loaded (so it can be saved or restarted); what ended is
+   * the typing. */
+  assert(editor_coroll_active(ed));
+
+  /* A complete take is savable, and what lands in the database is the typed
+   * text with its real times, not the ghost text and not the .lrc stamps. */
+  assert(editor_save(ed));
+  LyricBuffer stored_letters;
+  lb_init(&stored_letters);
+  assert(db_load_letters(db, song_id, &stored_letters));
+  assert(stored_letters.len == 29);
+  assert(stored_letters.coroll);
+  char *stored_text = lb_to_utf8(&stored_letters);
+  assert(strcmp(stored_text, "hold the line\nand then let go") == 0);
+  free(stored_text);
+  /* Typed with the song stopped at ~0, so every time is near the start: none
+   * of it ran off to the line stamps. */
+  for (size_t i = 0; i < stored_letters.len; i++) {
+    assert(stored_letters.items[i].corrected_time_ms < 1000);
+  }
+  lb_free(&stored_letters);
+
+  /* Restart clears the timing but keeps the words, ready to type again. */
   editor_coroll_restart(ed);
-  lb = editor_buffer(ed);
-  text = lb_to_utf8(lb);
-  assert(strcmp(text, "hold the line\nand then let go") == 0);
-  free(text);
-  assert(lb_visible_count(lb, 0) == 0);
+  assert(editor_coroll_active(ed));
+  assert(editor_coroll_typed_count(ed) == 0);
 
   /* Leaving CoRoll keeps the letters but drops the mode. */
   editor_coroll_exit(ed);
@@ -621,14 +652,6 @@ static void test_coroll_take(void) {
   assert(db_song_coroll(db, song_id, &stored_coroll));
   assert(stored_coroll);
 
-  /* A take in progress is not saved: the rest of the text still sits on its
-   * anchors, so persisting it now would store an unfinished line. */
-  assert(!editor_save(ed));
-
-  /* Finishing the take makes it savable. */
-  assert(editor_coroll_finish(ed));
-  assert(editor_save(ed));
-
   /* A reopened song remembers it is a CoRoll song. */
   editor_close_song(ed);
   SongRecord again = {0};
@@ -636,20 +659,21 @@ static void test_coroll_take(void) {
   assert(again.coroll);
   assert(editor_open_song(ed, &again));
   assert(editor_is_coroll(ed));
-  /* ...and reloads its letters with the flag, so replay renders correctly. */
-  assert(editor_buffer(ed)->coroll);
-  text = lb_to_utf8(editor_buffer(ed));
+  /* Its stored letters are the finished take. */
+  lb = editor_buffer(ed);
+  assert(lb->coroll);
+  text = lb_to_utf8(lb);
   assert(strcmp(text, "hold the line\nand then let go") == 0);
   free(text);
 
-  song_record_clear(&again);
   editor_free(ed);
   audio_free(audio);
-  song_record_clear(&song);
   library_free(lib);
   db_close(db);
+  g_remove(lrc_path);
+  g_remove(db_path);
+  g_rmdir(dir);
   g_free(lrc_path);
-  g_free(song_id);
   g_free(db_path);
   g_free(dir);
 }

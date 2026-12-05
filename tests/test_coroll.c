@@ -1,31 +1,25 @@
 #undef NDEBUG /* asserts must stay active in every build type */
 
-/* CoRoll: fixed text, performed timing.
- *
- * The rules under test:
- *   - every press places exactly one character, at the time it was pressed;
- *   - presses before a line's stamp are ignored, so text never arrives early;
- *   - characters nobody presses are filled at the end of their window, so a
- *     half-finished take still lines up with the song;
- *   - the text itself never changes, no matter what is typed. */
-
 #include "core/coroll.h"
 #include "core/lrc.h"
+#include "core/lyric_buffer.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static const char *SRC = "[00:10.00]ab\n"
-                         "[00:20.00]cd\n";
-
-static void begin(CoRoll *cr, Lrc *lrc) {
-  assert(lrc_parse(SRC, lrc));
-  assert(coroll_begin(cr, lrc));
+static void parse_into(const char *src, Lrc *lrc) {
+  lrc_init(lrc);
+  assert(lrc_parse(src, lrc));
 }
 
-static char *text_of(const CoRoll *cr) {
+/* The text of the take, as the user sees it. */
+static char *take_text(const CoRoll *cr) {
+  return lb_to_utf8(&cr->text);
+}
+
+static char *typed_text(const CoRoll *cr) {
   LyricBuffer out;
   lb_init(&out);
   assert(coroll_result(cr, &out));
@@ -34,278 +28,307 @@ static char *text_of(const CoRoll *cr) {
   return s;
 }
 
-/* The words are the LRC's from the very first frame: nothing is typed. */
-static void test_text_is_fixed(void) {
+/* The take is the whole .lrc text, present from the very start. */
+static void test_text_is_fixed_and_present(void) {
   Lrc lrc;
+  parse_into("[00:10.00]one two\n[00:20.00]three\n", &lrc);
   CoRoll cr;
-  begin(&cr, &lrc);
-  assert(cr.char_count == 5); /* a b \n c d */
-  char *s = text_of(&cr);
-  assert(strcmp(s, "ab\ncd") == 0);
-  free(s);
-  coroll_free(&cr);
-  lrc_free(&lrc);
-}
+  assert(coroll_begin(&cr, &lrc));
 
-/* A press inside a line's window places the next character there. */
-static void test_press_places_one_character(void) {
-  Lrc lrc;
-  CoRoll cr;
-  begin(&cr, &lrc);
-
-  CoRollPress hit;
-  assert(coroll_press(&cr, 10500, &hit));
-  assert(hit.index == 0);
-  assert(hit.line == 0);
-  assert(hit.time_ms == 10500);
-  assert(cr.buffer.items[0].corrected_time_ms == 10500);
-  /* The rest is untouched: the buffer keeps its anchors until placed. */
-  assert(cr.buffer.items[1].corrected_time_ms == 10000);
-
-  assert(coroll_press(&cr, 11000, NULL));
-  assert(cr.buffer.items[1].corrected_time_ms == 11000);
-
-  const CoRollTally t = coroll_tally(&cr);
-  assert(t.pressed == 2);
-  assert(t.filled == 0);
-
-  coroll_free(&cr);
-  lrc_free(&lrc);
-}
-
-/* Presses before a line's stamp are ignored: the words must not show early. */
-static void test_press_before_window_ignored(void) {
-  Lrc lrc;
-  CoRoll cr;
-  begin(&cr, &lrc);
-
-  assert(!coroll_press(&cr, 5000, NULL));
-  assert(!coroll_press(&cr, 9999, NULL));
+  char *text = take_text(&cr);
+  assert(strcmp(text, "one two\nthree") == 0);
+  free(text);
   assert(cr.cursor == 0);
-  assert(coroll_next_opens_at(&cr) == 10000);
+  assert(!cr.complete);
+  assert(coroll_line_count(&cr) == 2);
+  assert(coroll_line_of_cursor(&cr) == 1);
 
-  assert(coroll_press(&cr, 10000, NULL));
-  assert(cr.cursor == 1);
+  /* Nothing is typed yet, so nothing is stored. */
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "") == 0);
+  free(typed);
 
   coroll_free(&cr);
   lrc_free(&lrc);
 }
 
-/* Characters nobody pressed are filled at the end of their window, so the
- * next line still starts on time. */
-static void test_unpressed_text_is_filled(void) {
+/* The whole point: a press lands whenever it comes. The .lrc times are not
+ * gates. Pressing at t=0 works; pressing at t=999999 works. */
+static void test_press_any_time(void) {
   Lrc lrc;
+  parse_into("[00:10.00]ab\n", &lrc);
   CoRoll cr;
-  begin(&cr, &lrc);
+  assert(coroll_begin(&cr, &lrc));
 
-  assert(coroll_press(&cr, 12000, NULL));
-  /* Cross the 20 s boundary: the rest of line 0 closes out at 20000, and the
-   * take is still open because line 1 has not been reached. */
-  /* Nothing is due until the window that started at 20000 actually closes. */
-  assert(!coroll_advance(&cr, 19999));
+  /* Before the line's own stamp, which used to be refused. */
+  assert(coroll_press(&cr, 0));
+  assert(cr.cursor == 1);
+  assert(cr.chars[0].time_ms == 0);
 
-  /* At 20000 the rest of line 0 fills at 20000, and line 1's window is now
-   * the open one: still not complete. */
-  assert(coroll_advance(&cr, 20000));
-  assert(cr.buffer.items[0].corrected_time_ms == 12000);
-  assert(cr.buffer.items[1].corrected_time_ms == 20000); /* filled */
-  assert(cr.buffer.items[2].corrected_time_ms == 20000); /* the newline */
-  /* The newline belongs to line 0, which has a window end; line 1's first
-   * letter is the open one now, so the cursor is on it. */
-  assert(cr.cursor == 3);
+  /* Far after it. */
+  assert(coroll_press(&cr, 999999));
+  assert(cr.cursor == 2);
+  assert(cr.chars[1].time_ms == 999999);
+  assert(cr.complete);
+
+  /* Nothing left to type. */
+  assert(!coroll_press(&cr, 1000000));
+
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* The characters come from the file, in file order, never from the keyboard. */
+static void test_keys_do_not_decide_the_letters(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]xyz\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  /* Presses carry no letter at all; they only say "now". */
+  for (int i = 0; i < 3; i++) {
+    assert(coroll_press(&cr, 100 * i));
+  }
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "xyz") == 0);
+  free(typed);
+  char *whole = take_text(&cr);
+  assert(strcmp(whole, "xyz") == 0);
+  free(whole);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* Enter is part of the text and can be pressed like any other character. */
+static void test_enter_is_typed(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]ab\n[00:05.00]cd\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  char *text = take_text(&cr);
+  assert(strcmp(text, "ab\ncd") == 0);
+  free(text);
+
+  assert(coroll_press(&cr, 100)); /* a */
+  assert(coroll_press(&cr, 200)); /* b */
+  assert(cr.text.items[cr.cursor].codepoint == '\n');
+  assert(coroll_press(&cr, 300)); /* the Enter */
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "ab\n") == 0);
+  free(typed);
+  /* The line counter follows what was typed. */
+  assert(coroll_line_of_cursor(&cr) == 2);
+
+  assert(coroll_press(&cr, 400)); /* c */
+  assert(!cr.complete);
+  assert(coroll_press(&cr, 500)); /* d */
+  assert(cr.complete);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* Nothing is ever filled in for the user: the take is exactly what was
+ * typed, even if that is one character. */
+static void test_no_auto_fill(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]abcdef\n[00:01.00]ghij\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(coroll_press(&cr, 500));
   assert(!cr.complete);
 
-  /* The last line has no following stamp, so it stays performable until the
-   * take is finished explicitly. */
-  assert(coroll_finish(&cr, 25000));
-  assert(cr.complete);
-  /* The newline was already overdue at 20000, so only the last line moves. */
-  assert(cr.buffer.items[2].corrected_time_ms == 20000);
-  assert(cr.buffer.items[3].corrected_time_ms == 25000);
-  assert(cr.buffer.items[4].corrected_time_ms == 25000);
-
-  const CoRollTally t = coroll_tally(&cr);
-  assert(t.pressed == 1);
-  assert(t.filled == 4); /* every other character, including the newline */
-
-  coroll_free(&cr);
-  lrc_free(&lrc);
-}
-
-/* Every character placed completes the take. */
-static void test_completion(void) {
-  Lrc lrc;
-  CoRoll cr;
-  begin(&cr, &lrc);
-
-  /* Two presses place line 0. The next press at the boundary first catches
-   * up: the overdue characters of line 0 (the newline) fill at 20000, and the
-   * press itself lands on line 1's first letter. */
-  assert(coroll_press(&cr, 10100, NULL));
-  assert(coroll_press(&cr, 10200, NULL));
-  assert(coroll_press(&cr, 20000, NULL));
-  assert(cr.buffer.items[2].corrected_time_ms == 20000); /* newline filled */
-  assert(cr.buffer.items[3].corrected_time_ms == 20000); /* pressed */
-  assert(coroll_press(&cr, 20100, NULL));
-  assert(cr.complete);
-  assert(!coroll_press(&cr, 30000, NULL)); /* nothing left to place */
-  coroll_free(&cr);
-  lrc_free(&lrc);
-}
-
-/* The result carries the pressed times, so replay reproduces the take. */
-static void test_result_times(void) {
-  Lrc lrc;
-  CoRoll cr;
-  begin(&cr, &lrc);
-
-  assert(coroll_press(&cr, 11000, NULL));
-  assert(coroll_press(&cr, 12500, NULL));
-  assert(coroll_advance(&cr, 30000)); /* fill the rest */
-
-  LyricBuffer out;
-  lb_init(&out);
-  assert(coroll_result(&cr, &out));
-  assert(out.len == 5);
-  assert(out.items[0].corrected_time_ms == 11000);
-  assert(out.items[1].corrected_time_ms == 12500);
-  assert(out.items[2].corrected_time_ms == 20000); /* newline, filled */
-  assert(out.items[3].corrected_time_ms == 20000);
-  assert(out.items[4].corrected_time_ms == 20000);
-  char *s = lb_to_utf8(&out);
-  assert(strcmp(s, "ab\ncd") == 0);
-  free(s);
-  lb_free(&out);
-
-  coroll_free(&cr);
-  lrc_free(&lrc);
-}
-
-/* Spamming one key very fast still ends up placing the whole text: the fast
- * presses land inside the open windows and the slow remainder is filled. */
-static void test_spam(void) {
-  Lrc lrc;
-  CoRoll cr;
-  begin(&cr, &lrc);
-
-  /* 100 presses over 13 seconds; only presses inside a window count. */
-  int placed = 0;
-  for (int i = 0; i < 100; i++) {
-    const LyrollTimeMs t = 9000 + i * 130;
-    if (coroll_press(&cr, t, NULL)) {
-      placed++;
-    }
+  /* Time passing places nothing. */
+  for (int t = 0; t < 60000; t += 1000) {
+    assert(!coroll_tick(&cr, t));
   }
-  assert(placed > 0);
-  assert(cr.cursor <= cr.char_count);
-  /* Whatever happened, the text is unchanged. */
-  char *s = text_of(&cr);
-  assert(strcmp(s, "ab\ncd") == 0);
-  free(s);
+  assert(cr.cursor == 1);
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "a") == 0);
+  free(typed);
 
   coroll_free(&cr);
   lrc_free(&lrc);
 }
 
-/* A late press must not drag an old character forward: the missed ones fill
- * at their window end and the press applies to the next open one. */
-static void test_late_press_does_not_rewind(void) {
+/* Backspace takes the last character back, including after completion. */
+static void test_backspace(void) {
   Lrc lrc;
-  CoRoll cr;
-  begin(&cr, &lrc);
-
-  /* Nothing pressed during line 0; jump past it and press. */
-  assert(coroll_press(&cr, 25000, NULL));
-  assert(cr.buffer.items[0].corrected_time_ms == 20000); /* filled */
-  assert(cr.buffer.items[3].corrected_time_ms == 25000); /* pressed */
-
-  const CoRollTally t = coroll_tally(&cr);
-  assert(t.pressed == 1);
-  assert(t.filled == 3);
-
-  coroll_free(&cr);
-  lrc_free(&lrc);
-}
-
-/* Unicode text counts one character per code point, exactly like the LRC. */
-static void test_unicode(void) {
-  Lrc lrc;
-  assert(lrc_parse("[00:01.00]hé\n", &lrc));
+  parse_into("[00:00.00]abc\n", &lrc);
   CoRoll cr;
   assert(coroll_begin(&cr, &lrc));
-  assert(cr.char_count == 2);
-  assert(coroll_press(&cr, 1500, NULL));
-  assert(coroll_press(&cr, 1600, NULL));
+  assert(!coroll_backspace(&cr)); /* nothing typed yet */
+
+  assert(coroll_press(&cr, 10));
+  assert(coroll_press(&cr, 20));
+  assert(coroll_press(&cr, 30));
   assert(cr.complete);
+
+  assert(coroll_backspace(&cr));
+  assert(!cr.complete);
+  assert(cr.cursor == 2);
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "ab") == 0);
+  free(typed);
+
+  /* Typing again lands at the new time. */
+  assert(coroll_press(&cr, 77));
+  assert(cr.chars[2].time_ms == 77);
+
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* A take that outlives the song collapses the remainder to the end, so the
+ * stored result never runs past the audio and still starts where it should. */
+static void test_finish_collapses_to_the_end(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]abcd\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(coroll_press(&cr, 100));
+  assert(coroll_press(&cr, 200));
+  coroll_finish(&cr, 5000);
+  assert(cr.complete);
+  assert(cr.cursor == 4);
+  assert(cr.chars[0].time_ms == 100);
+  assert(cr.chars[1].time_ms == 200);
+  assert(cr.chars[2].time_ms == 5000);
+  assert(cr.chars[3].time_ms == 5000);
+
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "abcd") == 0);
+  free(typed);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* Pressing ahead of the audio keeps the real times: a fast typist is stored
+ * at the pace they actually typed, not dragged out to the song. */
+static void test_types_ahead_of_the_song(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]abcd\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(coroll_press(&cr, 100));
+  assert(coroll_press(&cr, 150));
+  assert(coroll_press(&cr, 200));
+  assert(coroll_press(&cr, 250));
+  assert(cr.complete);
+  coroll_finish(&cr, 60000); /* finishing later must not move them */
+  assert(cr.chars[0].time_ms == 100);
+  assert(cr.chars[1].time_ms == 150);
+  assert(cr.chars[2].time_ms == 200);
+  assert(cr.chars[3].time_ms == 250);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* The stored buffer is the typed prefix with its own times, and reads back
+ * through a fresh buffer (what the DB round-trip does). */
+static void test_result_round_trip(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]ab\n[00:03.00]cd\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(coroll_press(&cr, 40));
+  assert(coroll_press(&cr, 80));
+  assert(coroll_press(&cr, 120));
+  assert(coroll_press(&cr, 160));
+  assert(coroll_press(&cr, 200));
 
   LyricBuffer out;
   lb_init(&out);
   assert(coroll_result(&cr, &out));
-  char *s = lb_to_utf8(&out);
-  assert(strcmp(s, "hé") == 0);
-  free(s);
+  /* "ab\ncd" is five characters: the Enter is one of them. */
+  assert(out.len == 5);
+  assert(out.items[2].codepoint == '\n');
+  assert(out.coroll);
+  assert(out.items[0].corrected_time_ms == 40);
+  assert(out.items[3].corrected_time_ms == 160);
+  assert(out.items[4].corrected_time_ms == 200);
+
+  /* A reopened take re-initialised from those letters keeps the same words. */
+  CoRoll again;
+  assert(coroll_begin_text(&again, &out));
+  char *text = take_text(&again);
+  assert(strcmp(text, "ab\ncd") == 0);
+  free(text);
+  assert(again.cursor == 0);
+
+  coroll_free(&again);
   lb_free(&out);
   coroll_free(&cr);
   lrc_free(&lrc);
 }
 
-/* A file with no stamps opens everything at time 0: the user performs the
- * whole thing, which is the "no timing information at all" case. */
-static void test_untimed(void) {
+/* Restarting keeps the words and drops the timing. */
+static void test_restart_from_text(void) {
   Lrc lrc;
-  assert(lrc_parse("one\ntwo\n", &lrc));
+  parse_into("[00:00.00]two words\n", &lrc);
   CoRoll cr;
   assert(coroll_begin(&cr, &lrc));
-  assert(coroll_next_opens_at(&cr) == 0);
-  assert(coroll_press(&cr, 0, NULL));
-  assert(coroll_press(&cr, 500, NULL));
+  assert(coroll_press(&cr, 10));
+  assert(coroll_press(&cr, 20));
+
+  CoRoll fresh;
+  assert(coroll_begin_text(&fresh, &cr.text));
+  assert(fresh.cursor == 0);
+  assert(!fresh.complete);
+  char *text = take_text(&fresh);
+  assert(strcmp(text, "two words") == 0);
+  free(text);
+
+  coroll_free(&fresh);
   coroll_free(&cr);
   lrc_free(&lrc);
 }
 
-/* coroll_begin refuses nothing quietly: empty input fails and leaves the
- * struct usable. */
-static void test_begin_rejects_empty(void) {
+static void test_empty_input_is_refused(void) {
+  Lrc lrc;
+  lrc_init(&lrc);
   CoRoll cr;
-  Lrc empty;
-  lrc_init(&empty);
-  assert(!coroll_begin(&cr, &empty));
+  assert(!coroll_begin(&cr, &lrc));
   assert(!coroll_begin(&cr, NULL));
-  assert(!coroll_begin(NULL, &empty));
+  LyricBuffer empty;
+  lb_init(&empty);
+  assert(!coroll_begin_text(&cr, &empty));
+  lb_free(&empty);
+  lrc_free(&lrc);
 }
 
-/* Two lines sharing one stamp must both be performable; the second line's
- * characters open at the same moment rather than waiting for a later one. */
-static void test_shared_stamp(void) {
+/* Multi-byte text: the character count is code points, not bytes, and the
+ * typed prefix never splits one. */
+static void test_utf8_text(void) {
   Lrc lrc;
-  assert(lrc_parse("[00:05.00]ab\n[00:05.00]cd\n", &lrc));
+  parse_into("[00:00.00]é ü\n", &lrc);
   CoRoll cr;
   assert(coroll_begin(&cr, &lrc));
-  assert(coroll_press(&cr, 5000, NULL));
-  assert(coroll_press(&cr, 5000, NULL));
-  assert(coroll_press(&cr, 5000, NULL));
-  assert(coroll_press(&cr, 5100, NULL));
-  assert(coroll_press(&cr, 5200, NULL));
-  assert(cr.complete);
-  const CoRollTally t = coroll_tally(&cr);
-  assert(t.pressed == 5);
+  char *text = take_text(&cr);
+  assert(strcmp(text, "é ü") == 0);
+  free(text);
+  /* é, space, ü = 3 code points. */
+  assert(cr.text.len == 3);
+
+  assert(coroll_press(&cr, 10));
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "é") == 0);
+  free(typed);
   coroll_free(&cr);
   lrc_free(&lrc);
 }
 
 int main(void) {
-  test_text_is_fixed();
-  test_press_places_one_character();
-  test_press_before_window_ignored();
-  test_unpressed_text_is_filled();
-  test_completion();
-  test_result_times();
-  test_spam();
-  test_late_press_does_not_rewind();
-  test_unicode();
-  test_untimed();
-  test_begin_rejects_empty();
-  test_shared_stamp();
+  test_text_is_fixed_and_present();
+  test_press_any_time();
+  test_keys_do_not_decide_the_letters();
+  test_enter_is_typed();
+  test_no_auto_fill();
+  test_backspace();
+  test_finish_collapses_to_the_end();
+  test_types_ahead_of_the_song();
+  test_result_round_trip();
+  test_restart_from_text();
+  test_empty_input_is_refused();
+  test_utf8_text();
   printf("ok\n");
   return 0;
 }
