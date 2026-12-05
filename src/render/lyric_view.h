@@ -109,3 +109,8 @@ typedef struct {
 
 LyricCaretLine lyric_view_caret_line(const LyricView *view, size_t line_index,
                                      size_t typed, const char *utf8);
+
+/* Left edge for a block of lines laid out together, so a short line (a
+ * freshly started one, say) begins where the others do instead of being
+ * centred on its own width. `widest` is the widest line in the block. */
+double lyric_view_block_x(double width, double widest);

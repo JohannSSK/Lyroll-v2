@@ -268,35 +268,6 @@ static void test_utf8_lines(void) {
 /* A CoRoll take viewed fullscreen: the text is not a prefix, so the view must
  * still reveal only what has been performed and keep later lines out of the
  * progressive view. This is the combination the fullscreen key path creates. */
-static void test_one_line_shows_only_current(void) {
-  LyricBuffer lb;
-  build(&lb, "abc\ndef\nghi");
-  set_times(&lb, 100, 100);
-  char *utf8 = lb_to_utf8(&lb);
-  LyricViewParams params = lyric_view_default_params();
-  params.max_lines = 1;
-  params.reveal_only = true;
-  LyricView view;
-
-  /* Typed through the second line: only that line, nothing above it. */
-  assert(lyric_view_build(&lb, utf8, 450, &params, &view));
-  assert(view.line_count == 1);
-  assert(view.first_line == 1);
-  assert(view.lines[0].start_byte == 4 && view.lines[0].end_byte == 7);
-  lyric_view_clear(&view);
-
-  /* Same without reveal_only (word mode in fullscreen): still one line. */
-  params.reveal_only = false;
-  assert(lyric_view_build(&lb, utf8, 450, &params, &view));
-  assert(view.line_count == 1);
-  assert(view.first_line == 1);
-  assert(view.lines[0].start_byte == 4 && view.lines[0].end_byte == 7);
-  lyric_view_clear(&view);
-
-  free(utf8);
-  lb_free(&lb);
-}
-
 static void test_coroll_with_reveal_only(void) {
   LyricBuffer lb;
   build(&lb, "abc\ndef");
@@ -438,6 +409,53 @@ static void test_coroll_first_char_when_scrolled(void) {
   lb_free(&lb);
 }
 
+/* A block of lines is centred as a whole and its lines share a left edge, so a
+ * freshly started one-character line begins where the others do. Centring each
+ * line on its own width put a lone character in the middle of the screen, which
+ * looked like a stray letter appearing by itself. */
+static void test_block_shares_left_edge(void) {
+  const double width = 900.0;
+  /* Widest line 600: the block starts at 150. */
+  assert(lyric_view_block_x(width, 600.0) == 150.0);
+  /* The short line uses the same edge rather than being centred on its own
+   * 20px width, which would be 440. */
+  assert(lyric_view_block_x(width, 600.0) != (width - 20.0) * 0.5);
+  /* A block wider than the view starts at the edge, never negative. */
+  assert(lyric_view_block_x(width, 1200.0) == 0.0);
+  /* Empty block sits at the left. */
+  assert(lyric_view_block_x(width, 0.0) == width * 0.5);
+}
+
+
+static void test_one_line_shows_only_current(void) {
+  LyricBuffer lb;
+  build(&lb, "abc\ndef\nghi");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = 1;
+  LyricView view;
+
+  /* Progressive fullscreen: typed through the second line, only that line. */
+  params.reveal_only = true;
+  assert(lyric_view_build(&lb, utf8, 450, &params, &view));
+  assert(view.line_count == 1);
+  assert(view.first_line == 1);
+  assert(view.lines[0].start_byte == 4 && view.lines[0].end_byte == 7);
+  lyric_view_clear(&view);
+
+  /* Word mode in fullscreen (no reveal_only): still one line. */
+  params.reveal_only = false;
+  assert(lyric_view_build(&lb, utf8, 450, &params, &view));
+  assert(view.line_count == 1);
+  assert(view.first_line == 1);
+  assert(view.lines[0].start_byte == 4 && view.lines[0].end_byte == 7);
+  lyric_view_clear(&view);
+
+  free(utf8);
+  lb_free(&lb);
+}
+
 int main(void) {
   test_bytes_for_chars();
   test_line_of_char();
@@ -448,9 +466,10 @@ int main(void) {
   test_scrolls_to_current_line();
   test_reveal_only_hides_future_lines();
   test_coroll_with_reveal_only();
-  test_one_line_shows_only_current();
   test_caret_crosses_line_break();
   test_coroll_first_char_when_scrolled();
+  test_block_shares_left_edge();
+  test_one_line_shows_only_current();
   test_empty_buffer();
   test_utf8_lines();
   return 0;
