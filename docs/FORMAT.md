@@ -31,23 +31,24 @@ Stored in `$XDG_DATA_HOME/lyroll/lyroll.db` (usually
 
 ## CoRoll takes
 A CoRoll song stores its letters in the same `letters` table as any other
-song. Three things make a take different:
+song. A take is a typing test: the `.lrc` supplies the words, drawn as faint
+ghost text, and the user types over them at their own pace.
 
-- The text comes from the `.lrc`, not the keyboard. It never changes.
-- `raw_time_ms` and `corrected_time_ms` are the moment a key was pressed for
-  that character, so letters can be **out of time order**: performing line 3
-  before the line 2 stamp is impossible, but finishing a line early and
-  starting the next one late is normal.
-- Characters nobody pressed in time are stored at the closing moment of
-  their line's window, so a half-finished take still lines up with the song.
+- The text is the `.lrc`'s. Only the **time of each key press** is stored, as
+  `raw_time_ms` and `corrected_time_ms`.
+- Every character is taken in order, including the `'\n'` between lines, so
+  Enter is typed like any other key. Backspace un-types the last one.
+- Nothing is ever filled in for the user: a take that stops half way stores
+  exactly the half that was typed.
+- If typing outlives the song, the remainder collapses to the song's end, so
+  the result never runs past the audio. Typing ahead of the audio keeps the
+  real (earlier) times, so a fast typist is stored at their own pace.
+- The stored buffer is the typed prefix, so its length grows as the user types.
+  `songs.coroll` marks it, and a reopened take still renders as ghost text.
 
-Because the order is not chronological, rendering counts characters whose
-time has come rather than revealing a prefix. The `songs.coroll` flag is what
-tells a reopened take to render that way.
-
-The `.lrc` file itself is not copied into the library: it is read once, and
-the resulting timings are what is stored. Re-importing the same `.lrc` and
-pressing keys again replaces the take.
+The `.lrc` itself is not copied into the library: it is read once and the
+words become the take's text. Re-importing the same `.lrc` and typing again
+replaces the take.
 
 ## settings
 One row, always `id = 1`; the table is a singleton so there is no ambiguity

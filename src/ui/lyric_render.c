@@ -12,6 +12,8 @@ typedef struct {
   double highlight[3];
   double highlight_text[3];
   double background[3];
+  double ghost[3];
+  double caret[3];
 } Palette;
 
 static const Palette PALETTE = {
@@ -20,6 +22,10 @@ static const Palette PALETTE = {
     .highlight = {0.98, 0.74, 0.30},
     .highlight_text = {0.08, 0.07, 0.05},
     .background = {0.09, 0.09, 0.11},
+    /* The .lrc text the user is typing over: present, but clearly not typed. */
+    .ghost = {0.30, 0.31, 0.37},
+    /* The character the next key will fill. */
+    .caret = {0.98, 0.74, 0.30},
 };
 
 struct LyricRender {
@@ -115,6 +121,66 @@ static double draw_pill(cairo_t *cr, PangoLayout *layout, const char *text,
   return bw;
 }
 
+
+/* A CoRoll line, drawn the way a typing test is: the whole line sits there as
+ * faint ghost text, and the characters typed so far are painted over it in
+ * solid colour. `typed_here` is how many characters of this line have been
+ * typed. The caret is drawn separately, at the current character. */
+static void draw_coroll_line(cairo_t *cr, PangoLayout *layout, const char *text,
+                             size_t start_byte, size_t end_byte,
+                             size_t typed_here, double x, double y) {
+  /* Ghost first: the words the user is typing over. */
+  show_text(cr, layout, text, start_byte, end_byte, PALETTE.ghost, x, y);
+  if (typed_here == 0) {
+    return;
+  }
+  /* Byte offset just past the last typed character of this line. */
+  size_t cut = start_byte;
+  size_t seen = 0;
+  while (cut < end_byte && seen < typed_here) {
+    cut++;
+    while (cut < end_byte && ((unsigned char)text[cut] & 0xC0) == 0x80) {
+      cut++;
+    }
+    seen++;
+  }
+  show_text(cr, layout, text, start_byte, cut, PALETTE.revealed, x, y);
+}
+
+/* Characters in a byte span of UTF-8. */
+static size_t span_chars(const char *text, size_t start_byte, size_t end_byte) {
+  size_t n = 0;
+  for (size_t b = start_byte; b < end_byte; b++) {
+    if (((unsigned char)text[b] & 0xC0) != 0x80) {
+      n++;
+    }
+  }
+  return n;
+}
+
+/* The caret: a small underline under the character about to be typed, or at
+ * the end of the text when everything is done. */
+static void draw_caret(cairo_t *cr, PangoLayout *layout, const char *text,
+                       size_t start_byte, size_t end_byte, size_t at_byte,
+                       double x, double y) {
+  const double offset = layout_text(layout, text, start_byte, at_byte);
+  const double width =
+      at_byte < end_byte
+          ? layout_text(layout, text, at_byte, end_byte) -
+                layout_text(layout, text, at_byte + 1, end_byte)
+          : 8.0;
+  pango_layout_set_text(layout, "Ag", -1);
+  PangoRectangle probe;
+  pango_layout_get_pixel_extents(layout, NULL, &probe);
+  pango_layout_set_text(layout, text, -1);
+  const double h = (double)probe.height;
+  cairo_set_source_rgb(cr, PALETTE.caret[0], PALETTE.caret[1],
+                       PALETTE.caret[2]);
+  cairo_rectangle(cr, x + offset, y + h * 0.92,
+                  width < 3.0 ? 3.0 : width, 2.0);
+  cairo_fill(cr);
+}
+
 /* Draw the non-overlapping pieces prepared by lyric_view_line_parts(). */
 static void draw_line(cairo_t *cr, PangoLayout *layout, const char *text,
                       LyricLineParts parts, double x, double y) {
@@ -203,6 +269,54 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
     y = margin;
   }
 
+  /* A CoRoll buffer is a typing test: the .lrc text is always on screen as
+   * ghost text, and the typed characters are painted over it. Everything is
+   * centred on the full line width, so nothing shifts sideways as letters
+   * arrive. */
+  if (self->buffer.coroll) {
+    const size_t typed = self->view.revealed_chars;
+    size_t chars_seen = 0;
+    for (size_t i = 0; i < self->view.line_count; i++) {
+      const LyricSpan line = self->view.lines[i];
+      const double line_w =
+          layout_text(layout, self->utf8, line.start_byte, line.end_byte);
+      double line_x = margin;
+      const double avail = (double)width - margin * 2.0;
+      if (line_w < avail) {
+        line_x = margin + (avail - line_w) * 0.5;
+      }
+      const size_t line_chars = span_chars(self->utf8, line.start_byte,
+                                           line.end_byte);
+      size_t typed_here = 0;
+      if (typed > chars_seen) {
+        typed_here = typed - chars_seen;
+        if (typed_here > line_chars) {
+          typed_here = line_chars;
+        }
+      }
+      draw_coroll_line(cr, layout, self->utf8, line.start_byte, line.end_byte,
+                       typed_here, line_x, y);
+      /* The caret sits on this line while the cursor is inside it. */
+      if (typed >= chars_seen && typed <= chars_seen + line_chars) {
+        size_t cut = line.start_byte;
+        size_t seen = 0;
+        while (cut < line.end_byte && seen < (typed - chars_seen)) {
+          cut++;
+          while (cut < line.end_byte &&
+                 ((unsigned char)self->utf8[cut] & 0xC0) == 0x80) {
+            cut++;
+          }
+          seen++;
+        }
+        draw_caret(cr, layout, self->utf8, line.start_byte, line.end_byte, cut,
+                   line_x, y);
+      }
+      chars_seen += line_chars;
+      y += line_h;
+    }
+    return;
+  }
+
   for (size_t i = 0; i < self->view.line_count; i++) {
     /* Centre using the full line width plus the highlight pill's padding, so
      * text does not jump sideways as letters appear. */
@@ -273,6 +387,9 @@ void lyric_render_set_buffer(LyricRender *self, const LyricBuffer *lb) {
       break; /* out of memory: show what fits */
     }
   }
+  /* The copy must keep the mode: a CoRoll take draws as ghost text, and losing
+   * the flag here silently rendered it as an ordinary lyric. */
+  self->buffer.coroll = lb->coroll;
   g_free(self->utf8);
   self->utf8 = NULL;
   refresh_view(self);

@@ -43,6 +43,10 @@ typedef struct {
   bool complete;
   /* Future text is omitted from line parts in progressive view mode. */
   bool reveal_only;
+  /* Characters typed so far. For a CoRoll take the text is never a prefix, so
+   * this is what the renderer uses to decide what to paint over the ghost
+   * text. For normal mode it equals the revealed character count. */
+  size_t revealed_chars;
 } LyricView;
 
 /* Non-overlapping drawing pieces for a single line. If a word highlight
