@@ -9,6 +9,7 @@
 #include "render/lyric_view.h"
 #include "settings/settings.h"
 #include "timing/timing.h"
+#include "ui/lyric_render.h"
 
 /* The editor for one song: transport controls, type-mode capture and a
  * fullscreen progressive lyric view.
@@ -73,6 +74,9 @@ bool editor_is_playing(const Editor *editor);
 
 /* Lyric stage and scrubber, exposed for integration tests. */
 GtkWidget *editor_lyric_area(Editor *editor);
+
+/* The renderer drawing the lyrics, for tests and inspection. */
+LyricRender *editor_render(Editor *editor);
 
 /* Apply user settings: the timing offset re-times the letters already
  * captured, the font size and line count re-layout the stage. */

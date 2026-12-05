@@ -736,6 +736,78 @@ static void test_coroll_play_returns_focus(void) {
   g_free(dir);
 }
 
+/* Fullscreen is the viewer, not the editor: a CoRoll take there is written on
+ * screen, so only the typed text shows. The editor keeps the ghost text and the
+ * caret, because that is where you need to see what is left to type. */
+static void test_coroll_fullscreen_writes(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-write-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  char *lrc_path = g_build_filename(dir, "take.lrc", NULL);
+  FILE *f = fopen(lrc_path, "wb");
+  assert(f != NULL);
+  fputs("[00:00.50]hold the line\n[00:01.50]and then let go\n", f);
+  assert(fclose(f) == 0);
+
+  GtkWidget *win = gtk_window_new();
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  gtk_window_set_child(GTK_WINDOW(win), editor_widget(ed));
+  assert(editor_open_song(ed, &song));
+  assert(editor_coroll_load(ed, lrc_path));
+
+  /* The editor is a typing test: ghost text, caret, no writing view. */
+  assert(!editor_is_view_mode(ed));
+  assert(!lyric_render_get_writing(editor_render(ed)));
+
+  /* Fullscreen is the writing view. */
+  editor_set_view_mode(ed, true);
+  assert(editor_is_view_mode(ed));
+  assert(lyric_render_get_writing(editor_render(ed)));
+
+  /* Typing still works there, and the screen still holds the whole text so a
+   * half-written line is the only thing drawn. */
+  for (int i = 0; i < 5; i++) {
+    assert(editor_coroll_key(ed));
+  }
+  assert(editor_coroll_typed_count(ed) == 5);
+
+  /* Leaving fullscreen goes back to the typing test. */
+  editor_set_view_mode(ed, false);
+  assert(!lyric_render_get_writing(editor_render(ed)));
+
+  /* A normal song is not a writing view in fullscreen: it has no take. */
+  editor_coroll_exit(ed);
+  editor_set_view_mode(ed, true);
+  assert(!lyric_render_get_writing(editor_render(ed)));
+  editor_set_view_mode(ed, false);
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  editor_free(ed);
+  audio_free(audio);
+  library_free(lib);
+  db_close(db);
+  g_remove(lrc_path);
+  g_remove(db_path);
+  g_rmdir(dir);
+  g_free(lrc_path);
+  g_free(db_path);
+  g_free(dir);
+}
+
+
 int main(void) {
   ensure_display();
   test_headless_cycle();
@@ -745,6 +817,7 @@ int main(void) {
   test_editor_applies_settings();
   test_coroll_take();
   test_coroll_play_returns_focus();
+  test_coroll_fullscreen_writes();
   printf("ok\n");
   return 0;
 }

@@ -124,6 +124,8 @@ static void mark_dirty(Editor *self) {
 
 static void push_render_buffer(Editor *self) {
   lyric_render_set_buffer(self->render, &self->buffer);
+  lyric_render_set_writing(self->render,
+                           self->view_mode && self->buffer.coroll);
 }
 
 /* ---- status ---------------------------------------------------------- */
@@ -379,6 +381,10 @@ static void editor_update_render_params(Editor *self) {
   params.granularity = self->granularity;
   params.reveal_only = self->view_mode &&
                        self->granularity == LYROLL_GRANULARITY_LETTER;
+  /* A CoRoll take in fullscreen is a writing view: only the typed text, as if
+   * it were being written. */
+  lyric_render_set_writing(self->render,
+                           self->view_mode && self->buffer.coroll);
   lyric_render_set_params(self->render, &params);
 }
 
@@ -1120,6 +1126,11 @@ void editor_free(Editor *self) {
 GtkWidget *editor_widget(Editor *self) {
   g_return_val_if_fail(self != NULL, NULL);
   return self->root;
+}
+
+LyricRender *editor_render(Editor *self) {
+  g_return_val_if_fail(self != NULL, NULL);
+  return self->render;
 }
 
 GtkWidget *editor_lyric_area(Editor *self) {

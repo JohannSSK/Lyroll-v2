@@ -33,6 +33,12 @@ void lyric_render_set_params(LyricRender *render, const LyricViewParams *p);
 /* Text size in points (0 keeps the CSS default). */
 void lyric_render_set_font_size(LyricRender *render, double points);
 
+/* Writing view: draw only what has been written, as if the text were being
+ * written on screen. The .lrc is not shown underneath, there is no caret and
+ * nothing is highlighted. Used by the fullscreen viewer for a CoRoll take. */
+void lyric_render_set_writing(LyricRender *render, bool writing);
+bool lyric_render_get_writing(const LyricRender *render);
+
 /* Draw the current letter (authoring) or the current word (replay). */
 void lyric_render_set_granularity(LyricRender *render,
                                   LyrollGranularity granularity);

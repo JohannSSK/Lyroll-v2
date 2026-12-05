@@ -37,6 +37,9 @@ struct LyricRender {
   LyricViewParams params;
   LyrollTimeMs t_ms;
   double font_size; /* points; <= 0 keeps the default */
+  /* Writing view: only the typed text is drawn, as if it were being written.
+   * No ghost text, no caret, no highlight. */
+  bool writing;
   PangoFontDescription *font;
   PangoLayout *layout; /* owned; reused between draws */
 };
@@ -201,6 +204,66 @@ static void draw_line(cairo_t *cr, PangoLayout *layout, const char *text,
             parts.pending.end_byte, PALETTE.pending, cursor, y);
 }
 
+
+/* The writing view: the typed text and nothing else. The caret, the ghost text
+ * and the highlight all belong to the editor, where you need to see what is
+ * left to type. Fullscreen is for watching the words be written, so it draws
+ * exactly the characters that exist, and a half-typed line simply ends where
+ * the finger stopped.
+ *
+ * The block is centred on its own current size, so as characters arrive the
+ * text grows outward from the middle instead of jumping around. */
+static void draw_writing(cairo_t *cr, PangoLayout *layout,
+                         const LyricBuffer *lb, const char *utf8, size_t typed,
+                         double line_h, int width, int height) {
+  if (typed == 0) {
+    return;
+  }
+  /* Split the typed prefix into its lines. */
+  size_t line_count = 1;
+  for (size_t i = 0; i < typed; i++) {
+    if (lb->items[i].codepoint == '\n') {
+      line_count++;
+    }
+  }
+  size_t *starts = g_new0(size_t, line_count + 1);
+  size_t *ends = g_new0(size_t, line_count + 1);
+  size_t line = 0;
+  size_t byte = 0;
+  starts[0] = 0;
+  for (size_t i = 0; i < typed; i++) {
+    const size_t next = lyric_view_bytes_for_chars(utf8 + byte, 1);
+    if (lb->items[i].codepoint == '\n') {
+      ends[line] = byte;
+      line++;
+      starts[line] = byte + next;
+    }
+    byte += next;
+  }
+  ends[line] = byte;
+
+  const double block_h = line_h * (double)(line + 1);
+  double y = ((double)height - block_h) * 0.5;
+  if (y < 0.0) {
+    /* More lines than fit: keep the newest ones, as the editor does. */
+    y = (double)height - block_h;
+  }
+  for (size_t i = 0; i <= line; i++) {
+    if (ends[i] > starts[i]) {
+      const double line_w = layout_text(layout, utf8, starts[i], ends[i]);
+      const double avail = (double)width;
+      double x = 0.0;
+      if (line_w < avail) {
+        x = (avail - line_w) * 0.5;
+      }
+      show_text(cr, layout, utf8, starts[i], ends[i], PALETTE.revealed, x, y);
+    }
+    y += line_h;
+  }
+  g_free(starts);
+  g_free(ends);
+}
+
 static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
                     gpointer user_data) {
   (void)area;
@@ -264,6 +327,11 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
    * arrive. */
   if (self->buffer.coroll) {
     const size_t typed = self->view.revealed_chars;
+    if (self->writing) {
+      draw_writing(cr, layout, &self->buffer, self->utf8, typed, line_h,
+                   width, height);
+      return;
+    }
     for (size_t i = 0; i < self->view.line_count; i++) {
       const LyricSpan line = self->view.lines[i];
       const double line_w =
@@ -418,6 +486,21 @@ void lyric_render_set_font_size(LyricRender *self, double points) {
   }
   self->font = make_font(points);
   gtk_widget_queue_draw(self->area);
+}
+
+void lyric_render_set_writing(LyricRender *self, bool writing) {
+  g_return_if_fail(self != NULL);
+  if (self->writing == writing) {
+    return;
+  }
+  self->writing = writing;
+  refresh_view(self);
+  gtk_widget_queue_draw(self->area);
+}
+
+bool lyric_render_get_writing(const LyricRender *self) {
+  g_return_val_if_fail(self != NULL, false);
+  return self->writing;
 }
 
 void lyric_render_set_granularity(LyricRender *self,
