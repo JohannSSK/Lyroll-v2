@@ -147,17 +147,6 @@ static void draw_coroll_line(cairo_t *cr, PangoLayout *layout, const char *text,
   show_text(cr, layout, text, start_byte, cut, PALETTE.revealed, x, y);
 }
 
-/* Characters in a byte span of UTF-8. */
-static size_t span_chars(const char *text, size_t start_byte, size_t end_byte) {
-  size_t n = 0;
-  for (size_t b = start_byte; b < end_byte; b++) {
-    if (((unsigned char)text[b] & 0xC0) != 0x80) {
-      n++;
-    }
-  }
-  return n;
-}
-
 /* The caret: a small underline under the character about to be typed, or at
  * the end of the text when everything is done. */
 static void draw_caret(cairo_t *cr, PangoLayout *layout, const char *text,
@@ -275,9 +264,6 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
    * arrive. */
   if (self->buffer.coroll) {
     const size_t typed = self->view.revealed_chars;
-    /* Earlier lines may have scrolled away; the cursor is counted from the
-     * start of the whole text, so start from there. */
-    size_t chars_seen = self->view.first_char;
     for (size_t i = 0; i < self->view.line_count; i++) {
       const LyricSpan line = self->view.lines[i];
       const double line_w =
@@ -287,15 +273,11 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
       if (line_w < avail) {
         line_x = margin + (avail - line_w) * 0.5;
       }
-      const size_t line_chars =
-          span_chars(self->utf8, line.start_byte, line.end_byte);
-      /* The '\n' that ends a line is a character of the take too, so the
-       * cursor moves past it; forgetting it here put the caret on the wrong
-       * line the moment Enter was pressed. Gathered with the same helper the
-       * test drives, so the tested arithmetic is the drawn one. */
+      /* Which line the caret is on, and how much of this line is typed. All
+       * of it comes from the helper the test drives, so the tested arithmetic
+       * is the drawn arithmetic. */
       const LyricCaretLine caret_line =
           lyric_view_caret_line(&self->view, i, typed, self->utf8);
-      const bool has_newline = caret_line.ends_with_newline;
       draw_coroll_line(cr, layout, self->utf8, line.start_byte, line.end_byte,
                        caret_line.typed_on_line, line_x, y);
       /* The caret sits on this line while the cursor is inside it, including
@@ -314,7 +296,6 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
         draw_caret(cr, layout, self->utf8, line.start_byte, line.end_byte, cut,
                    line_x, y);
       }
-      chars_seen += line_chars + (has_newline ? 1 : 0);
       y += line_h;
     }
     return;
