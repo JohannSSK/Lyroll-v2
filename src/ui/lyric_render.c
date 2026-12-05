@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define HIGHLIGHT_PAD_PX 3.0
+
 /* Colours (sRGB, 0..1). Kept in one place for consistent lyric rendering. */
 typedef struct {
   double revealed[3];
@@ -10,6 +12,8 @@ typedef struct {
   double highlight[3];
   double highlight_text[3];
   double background[3];
+  double ghost[3];
+  double caret[3];
 } Palette;
 
 static const Palette PALETTE = {
@@ -18,6 +22,10 @@ static const Palette PALETTE = {
     .highlight = {0.98, 0.74, 0.30},
     .highlight_text = {0.08, 0.07, 0.05},
     .background = {0.09, 0.09, 0.11},
+    /* The .lrc text the user is typing over: present, but clearly not typed. */
+    .ghost = {0.30, 0.31, 0.37},
+    /* The character the next key will fill. */
+    .caret = {0.98, 0.74, 0.30},
 };
 
 struct LyricRender {
@@ -29,6 +37,9 @@ struct LyricRender {
   LyricViewParams params;
   LyrollTimeMs t_ms;
   double font_size; /* points; <= 0 keeps the default */
+  /* Writing view: only the typed text is drawn, as if it were being written.
+   * No ghost text, no caret, no highlight. */
+  bool writing;
   PangoFontDescription *font;
   PangoLayout *layout; /* owned; reused between draws */
 };
@@ -94,7 +105,7 @@ static double draw_pill(cairo_t *cr, PangoLayout *layout, const char *text,
   PangoRectangle logical;
   pango_layout_get_pixel_extents(layout, NULL, &logical);
 
-  const double pad = 3.0;
+  const double pad = HIGHLIGHT_PAD_PX;
   const double radius = 5.0;
   const double bx = x - pad;
   const double by = y + (double)logical.y - 2.0;
@@ -113,68 +124,144 @@ static double draw_pill(cairo_t *cr, PangoLayout *layout, const char *text,
   return bw;
 }
 
-/* Draw one line split into: revealed before the highlight, the highlighted
- * pill + its text, revealed after it, then the not-yet-sung remainder.
- *
- * Every boundary is clamped to this line, so a line that sits entirely in the
- * not-yet-sung part of the song is drawn fully dimmed and never repeats bytes
- * from an earlier line. */
-static void draw_line(cairo_t *cr, PangoLayout *layout, const char *text,
-                      LyricSpan line, size_t revealed_end,
-                      LyricSpan highlight, bool has_highlight, double x,
-                      double y) {
-  if (line.end_byte <= line.start_byte) {
+
+/* A CoRoll line, drawn the way a typing test is: the whole line sits there as
+ * faint ghost text, and the characters typed so far are painted over it in
+ * solid colour. `typed_here` is how many characters of this line have been
+ * typed. The caret is drawn separately, at the current character. */
+static void draw_coroll_line(cairo_t *cr, PangoLayout *layout, const char *text,
+                             size_t start_byte, size_t end_byte,
+                             size_t typed_here, double x, double y) {
+  /* Ghost first: the words the user is typing over. */
+  show_text(cr, layout, text, start_byte, end_byte, PALETTE.ghost, x, y);
+  if (typed_here == 0) {
     return;
   }
-  const size_t line_end = line.end_byte;
+  /* Byte offset just past the last typed character of this line. */
+  size_t cut = start_byte;
+  size_t seen = 0;
+  while (cut < end_byte && seen < typed_here) {
+    cut++;
+    while (cut < end_byte && ((unsigned char)text[cut] & 0xC0) == 0x80) {
+      cut++;
+    }
+    seen++;
+  }
+  show_text(cr, layout, text, start_byte, cut, PALETTE.revealed, x, y);
+}
 
-  /* The part of this line that has been sung. */
-  size_t rev_end = revealed_end;
-  if (rev_end > line_end) {
-    rev_end = line_end;
-  }
-  if (rev_end < line.start_byte) {
-    rev_end = line.start_byte;
-  }
+/* The caret: a small underline under the character about to be typed, or at
+ * the end of the text when everything is done. */
+static void draw_caret(cairo_t *cr, PangoLayout *layout, const char *text,
+                       size_t start_byte, size_t end_byte, size_t at_byte,
+                       double x, double y) {
+  const double offset = layout_text(layout, text, start_byte, at_byte);
+  const double width =
+      at_byte < end_byte
+          ? layout_text(layout, text, at_byte, end_byte) -
+                layout_text(layout, text, at_byte + 1, end_byte)
+          : 8.0;
+  pango_layout_set_text(layout, "Ag", -1);
+  PangoRectangle probe;
+  pango_layout_get_pixel_extents(layout, NULL, &probe);
+  pango_layout_set_text(layout, text, -1);
+  const double h = (double)probe.height;
+  cairo_set_source_rgb(cr, PALETTE.caret[0], PALETTE.caret[1],
+                       PALETTE.caret[2]);
+  cairo_rectangle(cr, x + offset, y + h * 0.92,
+                  width < 3.0 ? 3.0 : width, 2.0);
+  cairo_fill(cr);
+}
 
-  /* The highlight, if it falls on this line. */
-  bool hl_here = has_highlight && highlight.start_byte >= line.start_byte &&
-                 highlight.start_byte < line_end;
-  size_t hl_start = hl_here ? highlight.start_byte : 0;
-  size_t hl_end = hl_here ? highlight.end_byte : 0;
-  if (hl_end > line_end) {
-    hl_end = line_end;
-  }
-  /* A highlight that is not fully revealed yet would show unsung letters. */
-  if (hl_start < line.start_byte || hl_end <= hl_start || hl_start > rev_end) {
-    hl_here = false;
-  }
-
+/* Draw the non-overlapping pieces prepared by lyric_view_line_parts(). */
+static void draw_line(cairo_t *cr, PangoLayout *layout, const char *text,
+                      LyricLineParts parts, double x, double y) {
   double cursor = x;
+  show_text(cr, layout, text, parts.before.start_byte, parts.before.end_byte,
+            PALETTE.revealed, cursor, y);
+  cursor += layout_text(layout, text, parts.before.start_byte,
+                        parts.before.end_byte);
 
-  /* Revealed letters before the highlight. */
-  const size_t before_end = hl_here ? hl_start : rev_end;
-  show_text(cr, layout, text, line.start_byte, before_end, PALETTE.revealed,
-            cursor, y);
-  cursor += layout_text(layout, text, line.start_byte, before_end);
-
-  if (hl_here) {
-    const double pill_w = draw_pill(cr, layout, text, hl_start, hl_end,
-                                    cursor, y);
-    /* The pill spans the text plus its padding; the text starts at cursor. */
+  if (parts.has_highlight) {
+    /* Leave room after the previous glyph, then inset text in the pill. */
+    const double text_x = cursor + HIGHLIGHT_PAD_PX;
+    const double pill_w = draw_pill(cr, layout, text,
+                                    parts.highlight.start_byte,
+                                    parts.highlight.end_byte, text_x, y);
     cairo_set_source_rgb(cr, PALETTE.highlight_text[0],
                          PALETTE.highlight_text[1], PALETTE.highlight_text[2]);
-    cairo_move_to(cr, cursor, y);
+    cairo_move_to(cr, text_x, y);
     pango_cairo_show_layout(cr, layout);
     cursor += pill_w;
 
-    /* Revealed letters after the highlight. */
-    show_text(cr, layout, text, hl_end, rev_end, PALETTE.revealed, cursor, y);
-    cursor += layout_text(layout, text, hl_end, rev_end);
+    show_text(cr, layout, text, parts.after.start_byte, parts.after.end_byte,
+              PALETTE.revealed, cursor, y);
+    cursor += layout_text(layout, text, parts.after.start_byte,
+                          parts.after.end_byte);
   }
 
-  /* Everything from here to the end of the line is still unsung. */
-  show_text(cr, layout, text, rev_end, line_end, PALETTE.pending, cursor, y);
+  show_text(cr, layout, text, parts.pending.start_byte,
+            parts.pending.end_byte, PALETTE.pending, cursor, y);
+}
+
+
+/* The writing view: the typed text and nothing else. The caret, the ghost text
+ * and the highlight all belong to the editor, where you need to see what is
+ * left to type. Fullscreen is for watching the words be written, so it draws
+ * exactly the characters that exist, and a half-typed line simply ends where
+ * the finger stopped.
+ *
+ * The block is centred on its own current size, so as characters arrive the
+ * text grows outward from the middle instead of jumping around. */
+static void draw_writing(cairo_t *cr, PangoLayout *layout,
+                         const LyricBuffer *lb, const char *utf8, size_t typed,
+                         double line_h, int width, int height) {
+  if (typed == 0) {
+    return;
+  }
+  /* Split the typed prefix into its lines. */
+  size_t line_count = 1;
+  for (size_t i = 0; i < typed; i++) {
+    if (lb->items[i].codepoint == '\n') {
+      line_count++;
+    }
+  }
+  size_t *starts = g_new0(size_t, line_count + 1);
+  size_t *ends = g_new0(size_t, line_count + 1);
+  size_t line = 0;
+  size_t byte = 0;
+  starts[0] = 0;
+  for (size_t i = 0; i < typed; i++) {
+    const size_t next = lyric_view_bytes_for_chars(utf8 + byte, 1);
+    if (lb->items[i].codepoint == '\n') {
+      ends[line] = byte;
+      line++;
+      starts[line] = byte + next;
+    }
+    byte += next;
+  }
+  ends[line] = byte;
+
+  const double block_h = line_h * (double)(line + 1);
+  double y = ((double)height - block_h) * 0.5;
+  if (y < 0.0) {
+    /* More lines than fit: keep the newest ones, as the editor does. */
+    y = (double)height - block_h;
+  }
+  for (size_t i = 0; i <= line; i++) {
+    if (ends[i] > starts[i]) {
+      const double line_w = layout_text(layout, utf8, starts[i], ends[i]);
+      const double avail = (double)width;
+      double x = 0.0;
+      if (line_w < avail) {
+        x = (avail - line_w) * 0.5;
+      }
+      show_text(cr, layout, utf8, starts[i], ends[i], PALETTE.revealed, x, y);
+    }
+    y += line_h;
+  }
+  g_free(starts);
+  g_free(ends);
 }
 
 static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
@@ -234,22 +321,72 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
     y = margin;
   }
 
-  for (size_t i = 0; i < self->view.line_count; i++) {
-    /* Centre each line horizontally using its full (revealed + pending)
-     * width, so text does not jump sideways as letters appear. */
-    const LyricSpan line = self->view.lines[i];
-    double line_x = margin;
-    if (line.end_byte > line.start_byte) {
-      const double line_w = layout_text(layout, self->utf8, line.start_byte,
-                                        line.end_byte);
+  /* A CoRoll buffer is a typing test: the .lrc text is always on screen as
+   * ghost text, and the typed characters are painted over it. Everything is
+   * centred on the full line width, so nothing shifts sideways as letters
+   * arrive. */
+  if (self->buffer.coroll) {
+    const size_t typed = self->view.revealed_chars;
+    if (self->writing) {
+      draw_writing(cr, layout, &self->buffer, self->utf8, typed, line_h,
+                   width, height);
+      return;
+    }
+    for (size_t i = 0; i < self->view.line_count; i++) {
+      const LyricSpan line = self->view.lines[i];
+      const double line_w =
+          layout_text(layout, self->utf8, line.start_byte, line.end_byte);
+      double line_x = margin;
       const double avail = (double)width - margin * 2.0;
       if (line_w < avail) {
         line_x = margin + (avail - line_w) * 0.5;
       }
+      /* Which line the caret is on, and how much of this line is typed. All
+       * of it comes from the helper the test drives, so the tested arithmetic
+       * is the drawn arithmetic. */
+      const LyricCaretLine caret_line =
+          lyric_view_caret_line(&self->view, i, typed, self->utf8);
+      draw_coroll_line(cr, layout, self->utf8, line.start_byte, line.end_byte,
+                       caret_line.typed_on_line, line_x, y);
+      /* The caret sits on this line while the cursor is inside it, including
+       * at the very end (where the next key is the Enter). */
+      if (caret_line.on_this_line) {
+        size_t cut = line.start_byte;
+        size_t seen = 0;
+        while (cut < line.end_byte && seen < caret_line.typed_on_line) {
+          cut++;
+          while (cut < line.end_byte &&
+                 ((unsigned char)self->utf8[cut] & 0xC0) == 0x80) {
+            cut++;
+          }
+          seen++;
+        }
+        draw_caret(cr, layout, self->utf8, line.start_byte, line.end_byte, cut,
+                   line_x, y);
+      }
+      y += line_h;
     }
-    draw_line(cr, layout, self->utf8, line, self->view.revealed.end_byte,
-              self->view.highlight, self->view.highlight_index != (size_t)-1,
-              line_x, y);
+    return;
+  }
+
+  for (size_t i = 0; i < self->view.line_count; i++) {
+    /* Centre using the full line width plus the highlight pill's padding, so
+     * text does not jump sideways as letters appear. */
+    const LyricSpan line = self->view.lines[i];
+    const LyricLineParts parts = lyric_view_line_parts(&self->view, line);
+    double line_x = margin;
+    if (line.end_byte > line.start_byte) {
+      const double line_w = layout_text(layout, self->utf8, line.start_byte,
+                                        line.end_byte);
+      const double pill_pad =
+          parts.has_highlight ? 2.0 * HIGHLIGHT_PAD_PX : 0.0;
+      const double content_w = line_w + pill_pad;
+      const double avail = (double)width - margin * 2.0;
+      if (content_w < avail) {
+        line_x = margin + (avail - content_w) * 0.5;
+      }
+    }
+    draw_line(cr, layout, self->utf8, parts, line_x, y);
     y += line_h;
   }
 }
@@ -302,6 +439,9 @@ void lyric_render_set_buffer(LyricRender *self, const LyricBuffer *lb) {
       break; /* out of memory: show what fits */
     }
   }
+  /* The copy must keep the mode: a CoRoll take draws as ghost text, and losing
+   * the flag here silently rendered it as an ordinary lyric. */
+  self->buffer.coroll = lb->coroll;
   g_free(self->utf8);
   self->utf8 = NULL;
   refresh_view(self);
@@ -346,6 +486,21 @@ void lyric_render_set_font_size(LyricRender *self, double points) {
   }
   self->font = make_font(points);
   gtk_widget_queue_draw(self->area);
+}
+
+void lyric_render_set_writing(LyricRender *self, bool writing) {
+  g_return_if_fail(self != NULL);
+  if (self->writing == writing) {
+    return;
+  }
+  self->writing = writing;
+  refresh_view(self);
+  gtk_widget_queue_draw(self->area);
+}
+
+bool lyric_render_get_writing(const LyricRender *self) {
+  g_return_val_if_fail(self != NULL, false);
+  return self->writing;
 }
 
 void lyric_render_set_granularity(LyricRender *self,

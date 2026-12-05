@@ -1,0 +1,92 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "core/lrc.h"
+#include "core/lyric_buffer.h"
+#include "util/types.h"
+
+/* CoRoll: a typing test over the lyrics.
+ *
+ * An .lrc supplies the words, drawn as faint "ghost" text on screen. The user
+ * types on top of them at whatever speed they like; every character is placed
+ * at the song time its key was pressed. Enter is part of the text and can also
+ * be pressed at any moment.
+ *
+ * There are no windows and no gating: a press always lands on the next
+ * character, whenever it comes. Nothing is ever filled in for the user, so the
+ * take is exactly what was typed. If the song ends first, the song time simply
+ * stops moving and the rest of the take collapses to that final moment, so the
+ * result still starts on time and never runs past the audio.
+ *
+ * Pure C: no GTK, GStreamer, SQLite or GLib. The editor feeds it song time and
+ * key presses; tests drive it with no audio at all. */
+
+/* When one character was typed, and whether it has been yet. Kept on the
+ * caller's stack: nothing here is allocated. */
+typedef struct {
+  LyrollTimeMs time_ms;
+  bool placed;
+} CoRollChar;
+
+typedef struct {
+  /* Every character of the lyric buffer, as the .lrc wrote it. */
+  LyricBuffer text;
+
+  /* Song time of each typed character, parallel to `text`. */
+  CoRollChar *chars;
+
+  /* Number of characters typed so far: 0 .. text.len. Presses always land on
+   * the next one, so the typed text is exactly the first `cursor` characters
+   * of `text`. */
+  size_t cursor;
+
+  /* True once the whole text has been typed. */
+  bool complete;
+
+  /* The last song time seen, so a take that outlives its song can be pinned
+   * to the end rather than running off. */
+  LyrollTimeMs last_ms;
+} CoRoll;
+
+/* Prepare a take from parsed LRC text. The line table is copied into one
+ * LyricBuffer, lines separated by '\n'. Returns false on bad input or out of
+ * memory; on failure `cr` is left zeroed. */
+bool coroll_begin(CoRoll *cr, const Lrc *lrc);
+
+/* Same, from an already-flattened buffer (the take's own text), so a restart
+ * does not need the original .lrc. `text` is copied. */
+bool coroll_begin_text(CoRoll *cr, const LyricBuffer *text);
+
+void coroll_free(CoRoll *cr);
+
+/* One key press at `now_ms` places the next character there, whenever that is
+ * and whichever character it is (including '\n'). It is never refused. Returns
+ * false only when there is nothing left to type. */
+bool coroll_press(CoRoll *cr, LyrollTimeMs now_ms);
+
+/* Step back: the last typed character is un-typed. Works after the take is
+ * complete. Returns false when nothing has been typed. */
+bool coroll_backspace(CoRoll *cr);
+
+/* Note how far the song has got, so a take pinned to the end uses the real
+ * end. Returns true when the take is complete. */
+bool coroll_tick(CoRoll *cr, LyrollTimeMs now_ms);
+
+/* The song is over (or the user finished): anything still untyped collapses to
+ * `end_ms` and the take is complete. Characters already typed keep their real
+ * times, so pressing ahead of the audio stays honest. */
+void coroll_finish(CoRoll *cr, LyrollTimeMs end_ms);
+
+/* "line 3 of 12", 1-based, clamped. For the status line. */
+size_t coroll_line_of_cursor(const CoRoll *cr);
+
+/* Lines in the text. */
+size_t coroll_line_count(const CoRoll *cr);
+
+/* Build what to store: one LyricBuffer holding the typed prefix, each
+ * character carrying the song time it was typed at. `out` is cleared first.
+ * Returns false only on out-of-memory. */
+bool coroll_result(const CoRoll *cr, LyricBuffer *out);

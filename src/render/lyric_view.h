@@ -41,13 +41,35 @@ typedef struct {
   size_t highlight_index;
   /* True once every stored character is revealed. */
   bool complete;
+  /* Future text is omitted from line parts in progressive view mode. */
+  bool reveal_only;
+  /* Index of the first character of the first visible line within the whole
+   * text. Zero unless earlier lines have scrolled out of view. */
+  size_t first_char;
+  /* Characters typed so far. For a CoRoll take the text is never a prefix, so
+   * this is what the renderer uses to decide what to paint over the ghost
+   * text. For normal mode it equals the revealed character count. */
+  size_t revealed_chars;
 } LyricView;
+
+/* Non-overlapping drawing pieces for a single line. If a word highlight
+ * extends past the revealed prefix, its unrevealed characters belong to the
+ * highlight instead of being drawn a second time as pending text. */
+typedef struct {
+  LyricSpan before;
+  LyricSpan highlight;
+  LyricSpan after;
+  LyricSpan pending;
+  bool has_highlight;
+} LyricLineParts;
 
 typedef struct {
   /* Lines kept on screen; the current line scrolls into the last slot. */
   size_t max_lines;
   /* What the highlight covers. v1 authors and replays letters. */
   LyrollGranularity granularity;
+  /* Progressive mode hides pending text and lines after the current line. */
+  bool reveal_only;
 } LyricViewParams;
 
 LyricViewParams lyric_view_default_params(void);
@@ -61,6 +83,10 @@ bool lyric_view_build(const LyricBuffer *lb, const char *utf8,
                       LyrollTimeMs t_ms, const LyricViewParams *params,
                       LyricView *view);
 
+/* Split one displayed line into revealed prefix, highlight, revealed suffix,
+ * and pending suffix without overlapping byte ranges. */
+LyricLineParts lyric_view_line_parts(const LyricView *view, LyricSpan line);
+
 void lyric_view_clear(LyricView *view);
 
 /* Byte length of the UTF-8 encoding of the first n_chars code points of
@@ -70,3 +96,16 @@ size_t lyric_view_bytes_for_chars(const char *utf8, size_t n_chars);
 /* 0-based line number containing stored character `char_index`, or 0 when
  * the buffer is empty. Used to decide the scroll position. */
 size_t lyric_view_line_of_char(const LyricBuffer *lb, size_t char_index);
+
+/* Where the typing caret goes for character `typed` of a CoRoll take, given
+ * the visible lines. A line owns the '\n' that ends it, so once the Enter is
+ * typed the caret belongs to the start of the next line; forgetting that put
+ * the caret on the wrong line at every line break. */
+typedef struct {
+  bool on_this_line;      /* the caret belongs to this line */
+  size_t typed_on_line;   /* how many of its characters are typed */
+  bool ends_with_newline; /* the next character after this line is '\n' */
+} LyricCaretLine;
+
+LyricCaretLine lyric_view_caret_line(const LyricView *view, size_t line_index,
+                                     size_t typed, const char *utf8);

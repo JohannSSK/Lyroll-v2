@@ -208,42 +208,6 @@ same state.
 Reason: two players would drift apart. One source of truth for position
 and current letter.
 
-## Settings
-
-### Preferences in a GKeyFile, not the database
-
-Decision: user preferences live in `$XDG_CONFIG_HOME/lyroll/settings.ini`,
-read and written with GKeyFile in `src/settings/`. They are not in SQLite.
-
-Reason: preferences describe the user, not the songs. Keeping them out of the
-database means no schema change and no migration, and the file can be
-inspected or copied by hand. GKeyFile is GLib only, so the module is
-testable headlessly like `db/` and `library/`.
-
-Rejected: a `settings` table (a schema bump for six values, and it ties
-preferences to one database file); GSettings (needs a compiled schema
-installed before the app runs, which the sandbox build cannot do without
-extra steps).
-
-### Settings are a window, applied on change
-
-Decision: a Settings window opened from the header bar or Ctrl+comma. Each
-control applies at once and saves at once. There is no OK or Apply button.
-
-Reason: the values are small and reversible, and a Save step is one more thing
-to forget. Changes reach the editor through `editor_apply_settings()`.
-
-Rejected: a preferences dialog with Apply (more clicks for no gain).
-
-### The settings window is not an application window
-
-Decision: it is transient for the main window but not added to the
-GtkApplication. The App destroys it on shutdown.
-
-Reason: a hide-on-close window that belongs to the application counts as an
-application window, so the process would keep running after the main window
-closed.
-
 ## Scope
 
 ### No mp3 fetcher

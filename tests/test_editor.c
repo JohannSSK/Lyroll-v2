@@ -15,6 +15,7 @@
 #include "library/library.h"
 #include "render/lyric_view.h"
 #include "ui/editor.h"
+#include "ui/settings_dialog.h"
 
 #include <gtk/gtk.h>
 
@@ -93,29 +94,49 @@ static void ensure_display(void) {
   }
 }
 
-/* Lyrics must still be capturable after a transport button takes focus. The
- * editor owns a capture-phase key controller on its root, so descendant
- * controls cannot intercept unmodified lyric characters first. */
-static bool editor_captures_keys_from_root(Editor *editor) {
+/* Find the editor's capture-phase key controller; the test can emit its
+ * signal directly to exercise the same key handler used by the UI. */
+static GtkEventController *editor_key_controller(Editor *editor) {
   GListModel *controllers =
       gtk_widget_observe_controllers(editor_widget(editor));
-  bool found = false;
+  GtkEventController *found = NULL;
   const guint count = g_list_model_get_n_items(controllers);
   for (guint i = 0; i < count; i++) {
     GtkEventController *controller = GTK_EVENT_CONTROLLER(
         g_list_model_get_item(controllers, i));
-    if (GTK_IS_EVENT_CONTROLLER_KEY(controller) &&
-        gtk_event_controller_get_propagation_phase(controller) ==
-            GTK_PHASE_CAPTURE) {
-      found = true;
-    }
-    g_object_unref(controller);
-    if (found) {
+    if (GTK_IS_EVENT_CONTROLLER_KEY(controller)) {
+      found = controller; /* keep the reference returned by get_item */
       break;
     }
+    g_object_unref(controller);
   }
   g_object_unref(controllers);
   return found;
+}
+
+static bool editor_captures_keys_from_root(Editor *editor) {
+  GtkEventController *controller = editor_key_controller(editor);
+  if (controller == NULL) {
+    return false;
+  }
+  const bool captures =
+      gtk_event_controller_get_propagation_phase(controller) ==
+      GTK_PHASE_CAPTURE;
+  g_object_unref(controller);
+  return captures;
+}
+
+static bool editor_send_key(Editor *editor, guint keyval,
+                            GdkModifierType modifiers) {
+  GtkEventController *controller = editor_key_controller(editor);
+  if (controller == NULL) {
+    return false;
+  }
+  gboolean handled = FALSE;
+  g_signal_emit_by_name(controller, "key-pressed", keyval, (guint)0,
+                        modifiers, &handled);
+  g_object_unref(controller);
+  return handled;
 }
 
 static void test_headless_cycle(void) {
@@ -143,6 +164,38 @@ static void test_headless_cycle(void) {
   Editor *ed = editor_new(audio, lib, db);
   assert(editor_captures_keys_from_root(ed));
   assert(editor_open_song(ed, &song));
+
+  /* A changed scrubber position must seek the paused player. */
+  const LyrollTimeMs scrub_target = song.duration_ms / 2;
+  gtk_range_set_value(GTK_RANGE(editor_position_scale(ed)),
+                      (double)scrub_target / (double)song.duration_ms);
+  g_usleep(150 * 1000);
+  while (g_main_context_iteration(NULL, FALSE)) {
+  }
+  const LyrollTimeMs scrub_result = audio_song_ms(audio);
+  assert(scrub_result >= scrub_target - 10 &&
+         scrub_result <= scrub_target + 10);
+
+  /* Enter is a newline character, and Backspace removes exactly one typed
+   * character through the real key controller. */
+  assert(editor_send_key(ed, GDK_KEY_Return, 0));
+  assert(editor_buffer(ed)->len == 1);
+  assert(editor_buffer(ed)->items[0].codepoint == '\n');
+  assert(editor_send_key(ed, GDK_KEY_BackSpace, 0));
+  assert(editor_buffer(ed)->len == 0);
+  assert(editor_send_key(ed, GDK_KEY_x, 0));
+  assert(editor_buffer(ed)->len == 1);
+  assert(editor_send_key(ed, GDK_KEY_BackSpace, 0));
+  assert(editor_buffer(ed)->len == 0);
+
+  /* Fullscreen view mode is read-only: keys no longer author lyrics. */
+  assert(!editor_is_view_mode(ed));
+  editor_set_view_mode(ed, true);
+  assert(editor_is_view_mode(ed));
+  assert(!editor_send_key(ed, GDK_KEY_x, 0));
+  assert(editor_buffer(ed)->len == 0);
+  editor_set_view_mode(ed, false);
+  assert(!editor_is_view_mode(ed));
 
   /* Author at 0.25x, the slow pass the docs describe. */
   editor_set_rate(ed, 0.25);
@@ -352,11 +405,419 @@ static void test_rate_range(void) {
   g_free(dir);
 }
 
+/* The settings page must show exactly what it will hand back: a value the
+ * user did not touch keeps its stored value, and Cancel-vs-Apply cannot
+ * silently drop a field. No window is shown, so this runs headlessly. */
+static void test_settings_dialog_values(void) {
+  LyrollSettings in = settings_defaults();
+  in.timing_offset_ms = -250;
+  in.lyric_max_lines = 7;
+  in.editor_font_size = 30.0;
+  in.default_rate = 0.5;
+
+  SettingsDialog *dlg = settings_dialog_new(NULL, &in);
+  assert(dlg != NULL);
+
+  const LyrollSettings out = settings_dialog_values(dlg);
+  assert(settings_equal(&in, &out));
+
+  /* Out-of-range stored values are repaired rather than shown as-is. */
+  LyrollSettings bad = settings_defaults();
+  bad.editor_font_size = 2.0;
+  bad.lyric_max_lines = 0;
+  bad.default_rate = 9.0;
+  settings_dialog_set_values(dlg, &bad);
+  const LyrollSettings repaired = settings_dialog_values(dlg);
+  assert(settings_valid(&repaired));
+  assert(repaired.editor_font_size == SETTINGS_FONT_MIN);
+  assert(repaired.lyric_max_lines == SETTINGS_LINES_MIN);
+  assert(repaired.default_rate <= SETTINGS_RATE_MAX);
+
+  /* Resetting after edits must bring every control back. */
+  settings_dialog_set_values(dlg, &in);
+  const LyrollSettings round_trip = settings_dialog_values(dlg);
+  assert(settings_equal(&in, &round_trip));
+
+  settings_dialog_free(dlg);
+}
+
+/* Applying settings reaches the panes: a new offset re-times the letters
+ * already captured, and the font/line count change the layout values. */
+static void test_editor_applies_settings(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-setapply-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  assert(editor_open_song(ed, &song));
+
+  LyrollSettings s = settings_defaults();
+  s.timing_offset_ms = 0;
+  editor_apply_settings(ed, &s);
+
+  assert(audio_play(audio));
+  author(ed, "ab", 60);
+  assert(audio_pause(audio));
+
+  const LyricBuffer *lb = editor_buffer(ed);
+  assert(lb->len == 2);
+  const LyrollTimeMs raw0 = lb->items[0].raw_time_ms;
+
+  /* Shift every letter 300 ms earlier, then back. Raw times never move. */
+  s.timing_offset_ms = 300;
+  editor_apply_settings(ed, &s);
+  lb = editor_buffer(ed);
+  assert(lb->items[0].raw_time_ms == raw0);
+  assert(lb->items[0].corrected_time_ms ==
+         timing_correct(raw0, &(TimingParams){.offset_ms = 300}));
+  const LyrollTimeMs shifted = lb->items[0].corrected_time_ms;
+
+  s.timing_offset_ms = -300;
+  editor_apply_settings(ed, &s);
+  lb = editor_buffer(ed);
+  assert(lb->items[0].corrected_time_ms >= shifted);
+
+  /* Re-applying the same values is a no-op, not a re-time. */
+  const LyrollTimeMs before = lb->items[0].corrected_time_ms;
+  editor_apply_settings(ed, &s);
+  assert(editor_buffer(ed)->items[0].corrected_time_ms == before);
+
+  s.editor_font_size = 33.0;
+  s.lyric_max_lines = 6;
+  editor_apply_settings(ed, &s);
+  assert(editor_font_size(ed) == 33.0);
+
+  editor_free(ed);
+  audio_free(audio);
+  song_record_clear(&song);
+  library_free(lib);
+  db_close(db);
+  g_free(song_id);
+  g_free(db_path);
+  g_free(dir);
+}
+
+
+/* CoRoll end to end, with a real audio clock: import an .lrc, press keys at
+ * known song times, and read the take back. This is the integration the unit
+ * tests cannot cover: the editor, the clock and the database together. */
+static void test_coroll_take(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-coroll-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+  assert(!song.coroll);
+
+  char *lrc_path = g_build_filename(dir, "take.lrc", NULL);
+  FILE *f = fopen(lrc_path, "wb");
+  assert(f != NULL);
+  const char *lrc =
+      "[ti:Test]\n"
+      "[00:00.50]hold the line\n"
+      "[00:01.50]and then let go\n";
+  assert(fwrite(lrc, 1, strlen(lrc), f) == strlen(lrc));
+  assert(fclose(f) == 0);
+
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  assert(editor_open_song(ed, &song));
+  assert(!editor_is_coroll(ed));
+  assert(!editor_coroll_active(ed));
+
+  assert(editor_coroll_load(ed, lrc_path));
+  assert(editor_is_coroll(ed));
+  assert(editor_coroll_active(ed));
+
+  /* A typing test: the whole .lrc text is on screen from the start, as ghost
+   * text, and nothing has been typed yet. */
+  const LyricBuffer *lb = editor_buffer(ed);
+  char *text = lb_to_utf8(lb);
+  assert(strcmp(text, "hold the line\nand then let go") == 0);
+  free(text);
+  assert(lb->coroll);
+  /* The whole text is what gets drawn, so the user can see what to type. */
+  assert(lb->len == strlen("hold the line\nand then let go"));
+
+  /* The song has not started; a press still lands. That is the whole point:
+   * you type at your own pace, whenever you like. */
+  assert(editor_coroll_key(ed));
+  /* The screen still shows the whole ghost text; what changed is the take. */
+  lb = editor_buffer(ed);
+  text = lb_to_utf8(lb);
+  assert(strcmp(text, "hold the line\nand then let go") == 0);
+  free(text);
+  assert(editor_coroll_typed_count(ed) == 1);
+
+  /* Type a run of characters with the song stopped. */
+  for (int i = 0; i < 12; i++) {
+    assert(editor_coroll_key(ed));
+  }
+  assert(editor_coroll_typed_count(ed) == 13);
+
+  /* "hold the line" is 13 characters, so the next press is the Enter between
+   * the lines: it is part of the text and lands like any other character. */
+  assert(editor_coroll_key(ed)); /* the Enter */
+  assert(editor_coroll_typed_count(ed) == 14);
+
+  /* What has been typed so far is exactly the file's first characters. */
+  char *typed = NULL;
+  assert(editor_coroll_typed_text(ed, &typed));
+  assert(strcmp(typed, "hold the line\n") == 0);
+  free(typed);
+
+  /* Backspace takes the Enter back, so a wrong press is not permanent. */
+  assert(editor_coroll_backspace(ed));
+  assert(editor_coroll_typed_count(ed) == 13);
+  assert(editor_coroll_typed_text(ed, &typed));
+  assert(strcmp(typed, "hold the line") == 0);
+  free(typed);
+  assert(editor_coroll_key(ed)); /* put the Enter back */
+
+  /* The text can never be anything but the .lrc's. The press that types the
+   * last character reports false because the take is over, not because the
+   * key was refused. */
+  while (!editor_coroll_complete(ed)) {
+    if (!editor_coroll_key(ed)) {
+      assert(editor_coroll_typed_count(ed) == 29);
+      break;
+    }
+  }
+  assert(editor_coroll_complete(ed));
+  assert(editor_coroll_typed_count(ed) == 29);
+  assert(editor_coroll_typed_text(ed, &typed));
+  assert(strcmp(typed, "hold the line\nand then let go") == 0);
+  free(typed);
+  /* The take is still loaded (so it can be saved or restarted); what ended is
+   * the typing. */
+  assert(editor_coroll_active(ed));
+
+  /* A complete take is savable, and what lands in the database is the typed
+   * text with its real times, not the ghost text and not the .lrc stamps. */
+  assert(editor_save(ed));
+  LyricBuffer stored_letters;
+  lb_init(&stored_letters);
+  assert(db_load_letters(db, song_id, &stored_letters));
+  assert(stored_letters.len == 29);
+  assert(stored_letters.coroll);
+  char *stored_text = lb_to_utf8(&stored_letters);
+  assert(strcmp(stored_text, "hold the line\nand then let go") == 0);
+  free(stored_text);
+  /* Typed with the song stopped at ~0, so every time is near the start: none
+   * of it ran off to the line stamps. */
+  for (size_t i = 0; i < stored_letters.len; i++) {
+    assert(stored_letters.items[i].corrected_time_ms < 1000);
+  }
+  lb_free(&stored_letters);
+
+  /* Restart clears the timing but keeps the words, ready to type again. */
+  editor_coroll_restart(ed);
+  assert(editor_coroll_active(ed));
+  assert(editor_coroll_typed_count(ed) == 0);
+
+  /* Leaving CoRoll keeps the letters but drops the mode. */
+  editor_coroll_exit(ed);
+  assert(!editor_is_coroll(ed));
+  assert(!editor_coroll_active(ed));
+  bool stored_coroll = true;
+  assert(db_song_coroll(db, song_id, &stored_coroll));
+  assert(!stored_coroll);
+
+  /* Re-importing turns it back on and persists the flag. */
+  assert(editor_coroll_load(ed, lrc_path));
+  assert(editor_is_coroll(ed));
+  assert(db_song_coroll(db, song_id, &stored_coroll));
+  assert(stored_coroll);
+
+  /* A reopened song remembers it is a CoRoll song. */
+  editor_close_song(ed);
+  SongRecord again = {0};
+  assert(db_get_song(db, song_id, &again) == DB_OK);
+  assert(again.coroll);
+  assert(editor_open_song(ed, &again));
+  assert(editor_is_coroll(ed));
+  /* Its stored letters are the finished take. */
+  lb = editor_buffer(ed);
+  assert(lb->coroll);
+  text = lb_to_utf8(lb);
+  assert(strcmp(text, "hold the line\nand then let go") == 0);
+  free(text);
+
+  editor_free(ed);
+  audio_free(audio);
+  library_free(lib);
+  db_close(db);
+  g_remove(lrc_path);
+  g_remove(db_path);
+  g_rmdir(dir);
+  g_free(lrc_path);
+  g_free(db_path);
+  g_free(dir);
+}
+
+/* Starting a take must put the keyboard back in the lyrics. Every way into
+ * CoRoll begins with a click outside the editor (the header button, the file
+ * chooser, the Play button) and the editor's key controller only covers the
+ * editor, so without this the keys are swallowed and the take sits at 0 of 57
+ * forever. Reported as "I can't actually press though". */
+static void test_coroll_play_returns_focus(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-focus-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  char *lrc_path = g_build_filename(dir, "take.lrc", NULL);
+  FILE *f = fopen(lrc_path, "wb");
+  assert(f != NULL);
+  fputs("[00:00.50]hold the line\n", f);
+  assert(fclose(f) == 0);
+
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  assert(editor_open_song(ed, &song));
+  assert(editor_coroll_load(ed, lrc_path));
+
+  /* A window is needed for focus to live anywhere at all. */
+  GtkWidget *win = gtk_window_new();
+  gtk_window_set_child(GTK_WINDOW(win), editor_widget(ed));
+  GtkWidget *bystander = gtk_button_new_with_label("Play");
+  /* Put focus where clicking a toolbar button leaves it. */
+  gtk_widget_grab_focus(bystander);
+
+  /* Playing must hand the keyboard back to the lyrics. */
+  editor_toggle_play(ed);
+  GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(win));
+  assert(focus != NULL);
+  assert(focus == editor_lyric_area(ed));
+
+  editor_coroll_exit(ed);
+  gtk_window_destroy(GTK_WINDOW(win));
+  editor_free(ed);
+  library_free(lib);
+  db_close(db);
+  g_remove(lrc_path);
+  g_remove(db_path);
+  g_rmdir(dir);
+  g_free(lrc_path);
+  g_free(db_path);
+  g_free(dir);
+}
+
+/* Fullscreen is the viewer, not the editor: a CoRoll take there is written on
+ * screen, so only the typed text shows. The editor keeps the ghost text and the
+ * caret, because that is where you need to see what is left to type. */
+static void test_coroll_fullscreen_writes(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-write-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  char *lrc_path = g_build_filename(dir, "take.lrc", NULL);
+  FILE *f = fopen(lrc_path, "wb");
+  assert(f != NULL);
+  fputs("[00:00.50]hold the line\n[00:01.50]and then let go\n", f);
+  assert(fclose(f) == 0);
+
+  GtkWidget *win = gtk_window_new();
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  gtk_window_set_child(GTK_WINDOW(win), editor_widget(ed));
+  assert(editor_open_song(ed, &song));
+  assert(editor_coroll_load(ed, lrc_path));
+
+  /* The editor is a typing test: ghost text, caret, no writing view. */
+  assert(!editor_is_view_mode(ed));
+  assert(!lyric_render_get_writing(editor_render(ed)));
+
+  /* Fullscreen is the writing view. */
+  editor_set_view_mode(ed, true);
+  assert(editor_is_view_mode(ed));
+  assert(lyric_render_get_writing(editor_render(ed)));
+
+  /* Typing still works there, and the screen still holds the whole text so a
+   * half-written line is the only thing drawn. */
+  for (int i = 0; i < 5; i++) {
+    assert(editor_coroll_key(ed));
+  }
+  assert(editor_coroll_typed_count(ed) == 5);
+
+  /* Leaving fullscreen goes back to the typing test. */
+  editor_set_view_mode(ed, false);
+  assert(!lyric_render_get_writing(editor_render(ed)));
+
+  /* A normal song is not a writing view in fullscreen: it has no take. */
+  editor_coroll_exit(ed);
+  editor_set_view_mode(ed, true);
+  assert(!lyric_render_get_writing(editor_render(ed)));
+  editor_set_view_mode(ed, false);
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  editor_free(ed);
+  audio_free(audio);
+  library_free(lib);
+  db_close(db);
+  g_remove(lrc_path);
+  g_remove(db_path);
+  g_rmdir(dir);
+  g_free(lrc_path);
+  g_free(db_path);
+  g_free(dir);
+}
+
+
 int main(void) {
   ensure_display();
   test_headless_cycle();
   test_missing_asset_is_refused();
   test_rate_range();
+  test_settings_dialog_values();
+  test_editor_applies_settings();
+  test_coroll_take();
+  test_coroll_play_returns_focus();
+  test_coroll_fullscreen_writes();
   printf("ok\n");
   return 0;
 }

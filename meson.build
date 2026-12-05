@@ -27,6 +27,8 @@ sqlite = dependency('sqlite3')
 # Toolkit-free core: stdlib only. No GTK, GStreamer, SQLite or GLib in here.
 core = static_library(
   'lyroll_core',
+  'src/core/coroll.c',
+  'src/core/lrc.c',
   'src/core/lyric_buffer.c',
   include_directories: inc,
 )
@@ -37,6 +39,14 @@ render_lib = static_library(
   'src/render/lyric_view.c',
   include_directories: inc,
   link_with: core,
+)
+
+# Settings: user-visible values, defaults and bounds. Stdlib only.
+settings_lib = static_library(
+  'lyroll_settings',
+  'src/settings/settings.c',
+  include_directories: inc,
+  dependencies: [libm],
 )
 
 # Timing: raw -> corrected. Pure math, depends only on core.
@@ -53,7 +63,7 @@ db_lib = static_library(
   'src/db/db.c',
   include_directories: inc,
   dependencies: [glib, sqlite],
-  link_with: core,
+  link_with: [core, settings_lib],
 )
 
 # Library/import: GLib/GIO + db, no UI.
@@ -73,14 +83,6 @@ audio_lib = static_library(
   dependencies: [glib, gst],
 )
 
-# User preferences: GLib only (GKeyFile), no UI, no database.
-settings_lib = static_library(
-  'lyroll_settings',
-  'src/settings/settings.c',
-  include_directories: inc,
-  dependencies: [glib],
-)
-
 # GTK layers.
 ui_lib = static_library(
   'lyroll_ui',
@@ -88,13 +90,13 @@ ui_lib = static_library(
     'src/ui/app.c',
     'src/ui/editor.c',
     'src/ui/lyric_render.c',
-    'src/ui/settings_window.c',
+    'src/ui/settings_dialog.c',
     'src/ui/song_list.c',
   ],
   include_directories: inc,
   dependencies: [gtk, glib, libm],
-  link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib,
-              settings_lib],
+  link_with: [core, render_lib, timing, settings_lib, db_lib, library_lib,
+              audio_lib],
 )
 
 executable(
@@ -102,8 +104,8 @@ executable(
   'src/main.c',
   include_directories: inc,
   dependencies: [gtk, glib],
-  link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib,
-              settings_lib, ui_lib],
+  link_with: [core, render_lib, timing, settings_lib, db_lib, library_lib,
+              audio_lib, ui_lib],
 )
 
 # Developer tools (not installed, not tests).
@@ -140,6 +142,22 @@ if get_option('tests')
   )
   test('lyric_view', test_lyric_view)
 
+  test_lrc = executable(
+    'test_lrc',
+    'tests/test_lrc.c',
+    include_directories: inc,
+    link_with: [core],
+  )
+  test('lrc', test_lrc)
+
+  test_coroll = executable(
+    'test_coroll',
+    'tests/test_coroll.c',
+    include_directories: inc,
+    link_with: [core],
+  )
+  test('coroll', test_coroll)
+
   test_correction = executable(
     'test_correction',
     'tests/test_correction.c',
@@ -149,30 +167,30 @@ if get_option('tests')
   )
   test('correction', test_correction)
 
-  test_settings = executable(
-    'test_settings',
-    'tests/test_settings.c',
-    include_directories: inc,
-    dependencies: [glib],
-    link_with: settings_lib,
-  )
-  test('settings', test_settings)
-
   test_db = executable(
     'test_db',
     'tests/test_db.c',
     include_directories: inc,
     dependencies: [glib, sqlite],
-    link_with: [core, db_lib],
+    link_with: [core, settings_lib, db_lib],
   )
   test('db', test_db)
+
+  test_settings = executable(
+    'test_settings',
+    'tests/test_settings.c',
+    include_directories: inc,
+    dependencies: [glib, sqlite, libm],
+    link_with: [core, settings_lib, db_lib],
+  )
+  test('settings', test_settings)
 
   test_library = executable(
     'test_library',
     'tests/test_library.c',
     include_directories: inc,
     dependencies: [glib, gio],
-    link_with: [core, db_lib, library_lib],
+    link_with: [core, settings_lib, db_lib, library_lib],
   )
   test('library', test_library)
 
@@ -183,8 +201,8 @@ if get_option('tests')
     'tests/test_editor.c',
     include_directories: inc,
     dependencies: [gtk, glib, gio, gst, gst_pbutils, sqlite, libm],
-    link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib,
-                settings_lib, ui_lib],
+    link_with: [core, render_lib, timing, settings_lib, db_lib, library_lib,
+                audio_lib, ui_lib],
   )
   # The editor test builds GTK widgets but never shows a window; it accepts any
   # GDK backend, including headless Broadway. Exit code 77 means "no display",

@@ -1,61 +1,65 @@
 #pragma once
 
-#include <glib.h>
 #include <stdbool.h>
+#include <stddef.h>
 
-/* User preferences. Pure GLib: no GTK, GStreamer or SQLite, so the same
- * struct drives the settings window, the editor and the tests.
+#include "util/types.h"
+
+/* User-visible settings. Pure data: no GTK, no SQLite, no GLib, so the
+ * defaults, clamping and validation can be unit-tested and reused by any
+ * front end.
  *
- * Stored as an INI file at $XDG_CONFIG_HOME/lyroll/settings.ini (see
- * docs/decisions.md). Preferences are not song data, so they stay out of the
- * database. Every field has a default; a missing or unreadable value falls
- * back to it instead of failing the whole file. */
-
-/* Playback rates offered by the UI, slowest first. */
-#define SETTINGS_RATE_COUNT 8
-extern const double settings_rate_steps[SETTINGS_RATE_COUNT];
-
-typedef enum {
-  SETTINGS_HIGHLIGHT_AUTO,    /* letters while slowed, words at 1x */
-  SETTINGS_HIGHLIGHT_LETTERS, /* always a letter */
-  SETTINGS_HIGHLIGHT_WORDS,   /* always a word */
-} SettingsHighlight;
+ * Persistence lives in db/ (see db_load_settings / db_save_settings), the
+ * dialog that edits this lives in ui/settings_dialog. */
 
 typedef struct {
-  double default_rate;     /* rate a song opens at; one of settings_rate_steps */
-  int skip_seconds;        /* how far Back/Forward move, 1..60 */
-  int timing_offset_ms;    /* letters appear this much earlier, -500..500 */
-  double lyric_font_size;  /* lyric stage font size in points, 12..48 */
-  SettingsHighlight highlight;
-  bool confirm_remove;     /* ask before removing a song */
-} AppSettings;
+  /* Letters appear this many song-ms EARLIER than they were typed. One knob
+   * covers typing lag and output latency; it is tuned by ear. May be
+   * negative (letters appear later than typed). */
+  LyrollTimeMs timing_offset_ms;
 
-/* Limits, shared with the settings window so its controls cannot go outside
- * what settings_clamp() accepts. */
-#define SETTINGS_SKIP_MIN 1
-#define SETTINGS_SKIP_MAX 60
-#define SETTINGS_OFFSET_MIN (-500)
-#define SETTINGS_OFFSET_MAX 500
-#define SETTINGS_FONT_MIN 12.0
-#define SETTINGS_FONT_MAX 48.0
+  /* Lines the lyric stage keeps on screen. */
+  size_t lyric_max_lines;
 
-AppSettings settings_defaults(void);
+  /* Point size of the lyric text in the main window. */
+  double editor_font_size;
 
-/* Force every field into its allowed range; snaps default_rate to the nearest
- * offered step. */
-void settings_clamp(AppSettings *settings);
+  /* Playback rate the editor starts at when a song is opened. Always one of
+   * the offered rates; see editor_set_rate() for what is accepted. */
+  double default_rate;
+} LyrollSettings;
 
-/* Newly allocated path of the settings file. Caller frees with g_free. */
-char *settings_default_path(void);
+/* Bounds. The dialog clamps to these and the database refuses values outside
+ * them, so a hand-edited or corrupted database cannot produce a broken UI. */
+#define SETTINGS_OFFSET_MIN_MS (-500)
+#define SETTINGS_OFFSET_MAX_MS 500
+#define SETTINGS_LINES_MIN 1
+#define SETTINGS_LINES_MAX 8
+#define SETTINGS_FONT_MIN 8.0
+#define SETTINGS_FONT_MAX 96.0
+#define SETTINGS_RATE_MIN 0.25
+#define SETTINGS_RATE_MAX 2.0
 
-/* Read settings from path. A missing file yields the defaults and returns
- * true. A file that exists but cannot be parsed returns false with *error set
- * and *out still holds the defaults. */
-bool settings_load(const char *path, AppSettings *out, GError **error);
+/* The values a first-run install uses. Exposed as macros because the UI
+ * builds its first frame before any settings are loaded. */
+#define SETTINGS_DEFAULT_OFFSET_MS 100
+#define SETTINGS_DEFAULT_EDITOR_LINES 4
+#define SETTINGS_DEFAULT_EDITOR_FONT 22.0
+#define SETTINGS_DEFAULT_RATE 1.0
 
-/* Write settings to path, creating its directory. */
-bool settings_save(const AppSettings *settings, const char *path,
-                   GError **error);
+LyrollSettings settings_defaults(void);
 
-/* Human-readable names, for the settings window and for the file. */
-const char *settings_highlight_key(SettingsHighlight highlight);
+/* True when `s` is self-consistent: every field inside its bounds. */
+bool settings_valid(const LyrollSettings *s);
+
+/* Out-of-range fields are pulled into range, NaNs and zero sizes replaced by
+ * the defaults. Returns true when something had to change. Use this on values
+ * coming from disk or from a widget before applying them. */
+bool settings_clamp(LyrollSettings *s);
+
+/* True when the two describe the same configuration. */
+bool settings_equal(const LyrollSettings *a, const LyrollSettings *b);
+
+/* Human-readable summary of the timing offset, e.g. "+100 ms" or "-50 ms".
+ * Caller frees with free(). */
+char *settings_offset_label(LyrollTimeMs offset_ms);

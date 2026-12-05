@@ -77,30 +77,56 @@ static bool migrate(sqlite3 *h) {
     return true;
   }
 
-  /* v == 0: a new file, or the prototype's single-table database. */
+  /* One transaction carries the file through every step, so a failure leaves
+   * the version it started at. Steps are cumulative and cheap to read: each
+   * `if` is the migration that takes the file from v to v+1. */
   if (!exec(h, "BEGIN IMMEDIATE")) {
     return false;
   }
-  bool has_old = false;
-  bool ok = table_exists(h, "letters", &has_old);
-  if (ok && has_old) {
-    ok = exec(h, "ALTER TABLE letters RENAME TO letters_prototype");
+  bool ok = true;
+
+  if (v < 1) {
+    /* A new file, or the prototype's single-table database. */
+    bool has_old = false;
+    ok = table_exists(h, "letters", &has_old);
+    if (ok && has_old) {
+      ok = exec(h, "ALTER TABLE letters RENAME TO letters_prototype");
+    }
+    ok = ok && exec(h, "CREATE TABLE songs ("
+                       " id TEXT PRIMARY KEY,"
+                       " title TEXT NOT NULL,"
+                       " asset_path TEXT NOT NULL,"
+                       " original_path TEXT,"
+                       " duration_ms INTEGER NOT NULL DEFAULT 0,"
+                       " created_at INTEGER NOT NULL)");
+    ok = ok && exec(h, "CREATE TABLE letters ("
+                       " song_id TEXT NOT NULL"
+                       "   REFERENCES songs(id) ON DELETE CASCADE,"
+                       " idx INTEGER NOT NULL,"
+                       " codepoint INTEGER NOT NULL,"
+                       " raw_time_ms INTEGER NOT NULL,"
+                       " corrected_time_ms INTEGER NOT NULL,"
+                       " PRIMARY KEY (song_id, idx))");
   }
-  ok = ok && exec(h, "CREATE TABLE songs ("
-                     " id TEXT PRIMARY KEY,"
-                     " title TEXT NOT NULL,"
-                     " asset_path TEXT NOT NULL,"
-                     " original_path TEXT,"
-                     " duration_ms INTEGER NOT NULL DEFAULT 0,"
-                     " created_at INTEGER NOT NULL)");
-  ok = ok && exec(h, "CREATE TABLE letters ("
-                     " song_id TEXT NOT NULL"
-                     "   REFERENCES songs(id) ON DELETE CASCADE,"
-                     " idx INTEGER NOT NULL,"
-                     " codepoint INTEGER NOT NULL,"
-                     " raw_time_ms INTEGER NOT NULL,"
-                     " corrected_time_ms INTEGER NOT NULL,"
-                     " PRIMARY KEY (song_id, idx))");
+
+  if (ok && v < 2) {
+    /* A singleton row: the settings page always edits exactly one record. */
+    ok = exec(h, "CREATE TABLE settings ("
+                 " id INTEGER PRIMARY KEY CHECK (id = 1),"
+                 " timing_offset_ms INTEGER NOT NULL,"
+                 " lyric_max_lines INTEGER NOT NULL,"
+                 " editor_font_size REAL NOT NULL,"
+                 " default_rate REAL NOT NULL)");
+  }
+
+  if (ok && v < 3) {
+    /* CoRoll takes are stored in the same letters table, but a reopened take
+     * must render like one: unplaced characters stay hidden, and text may be
+     * out of time order. */
+    ok = exec(h, "ALTER TABLE songs ADD COLUMN coroll INTEGER NOT NULL"
+                 " DEFAULT 0");
+  }
+
   ok = ok && exec(h, "PRAGMA user_version = " G_STRINGIFY(DB_SCHEMA_VERSION));
   if (!ok) {
     exec(h, "ROLLBACK");
@@ -165,7 +191,8 @@ bool db_insert_song(Db *db, const SongRecord *song) {
                        false);
   sqlite3_stmt *st =
       prepare(db->h, "INSERT INTO songs (id, title, asset_path, original_path,"
-                     " duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)");
+                     " duration_ms, created_at, coroll)"
+                     " VALUES (?, ?, ?, ?, ?, ?, ?)");
   if (st == NULL) {
     return false;
   }
@@ -173,7 +200,8 @@ bool db_insert_song(Db *db, const SongRecord *song) {
             bind_text(st, 3, song->asset_path) &&
             bind_text(st, 4, song->original_path) &&
             sqlite3_bind_int64(st, 5, song->duration_ms) == SQLITE_OK &&
-            sqlite3_bind_int64(st, 6, song->created_at) == SQLITE_OK;
+            sqlite3_bind_int64(st, 6, song->created_at) == SQLITE_OK &&
+            sqlite3_bind_int(st, 7, song->coroll ? 1 : 0) == SQLITE_OK;
   if (ok && sqlite3_step(st) != SQLITE_DONE) {
     g_printerr("[db] insert song failed: %s\n", sqlite3_errmsg(db->h));
     ok = false;
@@ -189,10 +217,11 @@ static void read_song_row(sqlite3_stmt *st, SongRecord *out) {
   out->original_path = g_strdup((const char *)sqlite3_column_text(st, 3));
   out->duration_ms = sqlite3_column_int64(st, 4);
   out->created_at = sqlite3_column_int64(st, 5);
+  out->coroll = sqlite3_column_int(st, 6) != 0;
 }
 
 #define SONG_COLUMNS                                                           \
-  "id, title, asset_path, original_path, duration_ms, created_at"
+  "id, title, asset_path, original_path, duration_ms, created_at, coroll"
 
 DbStatus db_get_song(Db *db, const char *id, SongRecord *out) {
   g_return_val_if_fail(db != NULL && id != NULL && out != NULL, DB_ERROR);
@@ -373,6 +402,113 @@ bool db_load_letters(Db *db, const char *song_id, LyricBuffer *lb) {
   sqlite3_finalize(st);
   if (!ok) {
     lb_clear(lb);
+    return false;
   }
+  /* The mode lives on the song, so the caller does not have to remember it
+   * when reloading a take. */
+  bool coroll = false;
+  if (db_song_coroll(db, song_id, &coroll)) {
+    lb->coroll = coroll;
+  }
+  return true;
+}
+
+/* ---- CoRoll mode ----------------------------------------------------- */
+
+bool db_song_coroll(Db *db, const char *song_id, bool *out) {
+  g_return_val_if_fail(db != NULL && song_id != NULL && out != NULL, false);
+  *out = false;
+  sqlite3_stmt *st =
+      prepare(db->h, "SELECT coroll FROM songs WHERE id = ?");
+  if (st == NULL) {
+    return false;
+  }
+  bool ok = bind_text(st, 1, song_id);
+  if (ok) {
+    const int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+      *out = sqlite3_column_int(st, 0) != 0;
+    } else if (rc != SQLITE_DONE) {
+      ok = false;
+    }
+  }
+  sqlite3_finalize(st);
+  return ok;
+}
+
+bool db_set_song_coroll(Db *db, const char *song_id, bool coroll) {
+  g_return_val_if_fail(db != NULL && song_id != NULL, false);
+  sqlite3_stmt *st =
+      prepare(db->h, "UPDATE songs SET coroll = ? WHERE id = ?");
+  if (st == NULL) {
+    return false;
+  }
+  bool ok = sqlite3_bind_int(st, 1, coroll ? 1 : 0) == SQLITE_OK &&
+            bind_text(st, 2, song_id) &&
+            sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok;
+}
+
+/* ---- settings -------------------------------------------------------- */
+
+bool db_load_settings(Db *db, LyrollSettings *out) {
+  g_return_val_if_fail(db != NULL && out != NULL, false);
+  *out = settings_defaults();
+
+  sqlite3_stmt *st =
+      prepare(db->h, "SELECT timing_offset_ms, lyric_max_lines,"
+                     " editor_font_size, default_rate"
+                     " FROM settings WHERE id = 1");
+  if (st == NULL) {
+    return false;
+  }
+
+  LyrollSettings s = settings_defaults();
+  const int rc = sqlite3_step(st);
+  if (rc == SQLITE_ROW) {
+    s.timing_offset_ms = sqlite3_column_int64(st, 0);
+    s.lyric_max_lines = (size_t)sqlite3_column_int64(st, 1);
+    s.editor_font_size = sqlite3_column_double(st, 2);
+    s.default_rate = sqlite3_column_double(st, 3);
+  } else if (rc != SQLITE_DONE) {
+    sqlite3_finalize(st);
+    return false;
+  }
+  sqlite3_finalize(st);
+
+  /* A hand-edited or truncated file must not produce a broken UI. */
+  (void)settings_clamp(&s);
+  *out = s;
+  return true;
+}
+
+bool db_save_settings(Db *db, const LyrollSettings *settings) {
+  g_return_val_if_fail(db != NULL && settings != NULL, false);
+  LyrollSettings s = *settings;
+  (void)settings_clamp(&s);
+
+  sqlite3_stmt *st =
+      prepare(db->h, "INSERT INTO settings (id, timing_offset_ms,"
+                     " lyric_max_lines, editor_font_size, default_rate)"
+                     " VALUES (1, ?, ?, ?, ?)"
+                     " ON CONFLICT(id) DO UPDATE SET"
+                     " timing_offset_ms = excluded.timing_offset_ms,"
+                     " lyric_max_lines = excluded.lyric_max_lines,"
+                     " editor_font_size = excluded.editor_font_size,"
+                     " default_rate = excluded.default_rate");
+  if (st == NULL) {
+    return false;
+  }
+
+  bool ok = sqlite3_bind_int64(st, 1, s.timing_offset_ms) == SQLITE_OK &&
+            sqlite3_bind_int64(st, 2, (sqlite3_int64)s.lyric_max_lines) ==
+                SQLITE_OK &&
+            sqlite3_bind_double(st, 3, s.editor_font_size) == SQLITE_OK &&
+            sqlite3_bind_double(st, 4, s.default_rate) == SQLITE_OK;
+  if (ok) {
+    ok = sqlite3_step(st) == SQLITE_DONE;
+  }
+  sqlite3_finalize(st);
   return ok;
 }

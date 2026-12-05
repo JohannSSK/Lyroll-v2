@@ -6,7 +6,8 @@
 #include "util/types.h"
 
 /* Draws the lyric text: revealed letters in the foreground colour, the
- * current letter/word highlighted, unrevealed letters dimmed.
+ * current letter/word highlighted, unrevealed letters dimmed in the editor and
+ * hidden in progressive view mode.
  *
  * The renderer owns a copy of lyric data. The Editor supplies that snapshot
  * and the current song time; the renderer rebuilds the LyricView itself so
@@ -32,6 +33,12 @@ void lyric_render_set_params(LyricRender *render, const LyricViewParams *p);
 /* Text size in points (0 keeps the CSS default). */
 void lyric_render_set_font_size(LyricRender *render, double points);
 
+/* Writing view: draw only what has been written, as if the text were being
+ * written on screen. The .lrc is not shown underneath, there is no caret and
+ * nothing is highlighted. Used by the fullscreen viewer for a CoRoll take. */
+void lyric_render_set_writing(LyricRender *render, bool writing);
+bool lyric_render_get_writing(const LyricRender *render);
+
 /* Draw the current letter (authoring) or the current word (replay). */
 void lyric_render_set_granularity(LyricRender *render,
                                   LyrollGranularity granularity);
@@ -39,3 +46,4 @@ void lyric_render_set_granularity(LyricRender *render,
 /* The most recent layout, for tests and inspection. Returns the internal
  * view; do not free it. */
 const LyricView *lyric_render_view(const LyricRender *render);
+

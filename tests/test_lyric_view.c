@@ -49,6 +49,7 @@ static void test_nothing_revealed(void) {
   LyricView view;
   const LyricViewParams p = lyric_view_default_params();
   assert(lyric_view_build(&lb, utf8, 0, &p, &view));
+  assert(!view.reveal_only);
   assert(view.line_count == 1);
   assert(view.lines[0].start_byte == 0 && view.lines[0].end_byte == 5);
   assert(view.revealed.start_byte == 0 && view.revealed.end_byte == 0);
@@ -103,6 +104,70 @@ static void test_partial_and_highlight(void) {
   lb_free(&lb);
 }
 
+static void test_word_highlight_does_not_duplicate_suffix(void) {
+  LyricBuffer lb;
+  build(&lb, "hi there friend");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.granularity = LYROLL_GRANULARITY_WORD;
+  LyricView view;
+
+  /* At 450 ms the 't' is current. Word mode highlights all of "there", but
+   * the still-pending word suffix must not also be drawn as pending text. */
+  assert(lyric_view_build(&lb, utf8, 450, &params, &view));
+  assert(view.revealed.end_byte == 4);
+  const LyricLineParts parts =
+      lyric_view_line_parts(&view, view.lines[0]);
+  assert(parts.has_highlight);
+  assert(parts.before.start_byte == 0 && parts.before.end_byte == 3);
+  assert(parts.highlight.start_byte == 3 && parts.highlight.end_byte == 8);
+  assert(parts.after.start_byte == 8 && parts.after.end_byte == 8);
+  assert(parts.pending.start_byte == 8 && parts.pending.end_byte == 15);
+  lyric_view_clear(&view);
+  free(utf8);
+  lb_free(&lb);
+}
+
+static void test_word_separators_are_not_highlighted(void) {
+  LyricBuffer lb;
+  build(&lb, "hi there\nnext");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.granularity = LYROLL_GRANULARITY_WORD;
+  LyricView view;
+
+  /* The current character is the space after "hi". It must not expand into
+   * a highlight spanning both neighboring words. */
+  assert(lyric_view_build(&lb, utf8, 350, &params, &view));
+  assert(view.highlight_index == 2);
+  assert(view.highlight.start_byte == 0 && view.highlight.end_byte == 0);
+  assert(!lyric_view_line_parts(&view, view.lines[0]).has_highlight);
+  lyric_view_clear(&view);
+
+  /* Letter mode also treats a space as spacing, not as a blank highlighted
+   * character. */
+  params.granularity = LYROLL_GRANULARITY_LETTER;
+  assert(lyric_view_build(&lb, utf8, 350, &params, &view));
+  assert(view.highlight.start_byte == 0 && view.highlight.end_byte == 0);
+  assert(!lyric_view_line_parts(&view, view.lines[0]).has_highlight);
+  lyric_view_clear(&view);
+
+  params.granularity = LYROLL_GRANULARITY_WORD;
+  /* A revealed newline is a separator too; it must not highlight the prior
+   * line or the next one. */
+  assert(lyric_view_build(&lb, utf8, 950, &params, &view));
+  assert(view.highlight_index == 8);
+  assert(view.highlight.start_byte == 0 && view.highlight.end_byte == 0);
+  for (size_t i = 0; i < view.line_count; i++) {
+    assert(!lyric_view_line_parts(&view, view.lines[i]).has_highlight);
+  }
+  lyric_view_clear(&view);
+  free(utf8);
+  lb_free(&lb);
+}
+
 static void test_scrolls_to_current_line(void) {
   LyricBuffer lb;
   build(&lb, "a\nb\nc\nd\ne\nf");
@@ -132,6 +197,39 @@ static void test_scrolls_to_current_line(void) {
   assert(view.lines[2].start_byte == 10 && view.lines[2].end_byte == 11);
   lyric_view_clear(&view);
 
+  free(utf8);
+  lb_free(&lb);
+}
+
+static void test_reveal_only_hides_future_lines(void) {
+  LyricBuffer lb;
+  build(&lb, "abc\ndef\nghi\njkl");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = 2;
+  params.reveal_only = true;
+  LyricView view;
+
+  /* At the start, show only the current line rather than blank future lines. */
+  assert(lyric_view_build(&lb, utf8, 150, &params, &view));
+  assert(view.reveal_only);
+  assert(view.line_count == 1 && view.first_line == 0);
+  assert(view.lines[0].start_byte == 0 && view.lines[0].end_byte == 3);
+  const LyricLineParts parts =
+      lyric_view_line_parts(&view, view.lines[0]);
+  assert(parts.has_highlight);
+  assert(parts.highlight.start_byte == 0 && parts.highlight.end_byte == 1);
+  assert(parts.pending.start_byte == 3 && parts.pending.end_byte == 3);
+  lyric_view_clear(&view);
+
+  /* At the start of line two, show the previous line and the current one;
+   * keep later lyrics out of the fullscreen progressive view. */
+  assert(lyric_view_build(&lb, utf8, 450, &params, &view));
+  assert(view.line_count == 2 && view.first_line == 0);
+  assert(view.lines[0].start_byte == 0 && view.lines[0].end_byte == 3);
+  assert(view.lines[1].start_byte == 4 && view.lines[1].end_byte == 7);
+  lyric_view_clear(&view);
   free(utf8);
   lb_free(&lb);
 }
@@ -167,12 +265,192 @@ static void test_utf8_lines(void) {
   lb_free(&lb);
 }
 
+/* A CoRoll take viewed fullscreen: the text is not a prefix, so the view must
+ * still reveal only what has been performed and keep later lines out of the
+ * progressive view. This is the combination the fullscreen key path creates. */
+static void test_one_line_shows_only_current(void) {
+  LyricBuffer lb;
+  build(&lb, "abc\ndef\nghi");
+  set_times(&lb, 100, 100);
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = 1;
+  params.reveal_only = true;
+  LyricView view;
+
+  /* Typed through the second line: only that line, nothing above it. */
+  assert(lyric_view_build(&lb, utf8, 450, &params, &view));
+  assert(view.line_count == 1);
+  assert(view.first_line == 1);
+  assert(view.lines[0].start_byte == 4 && view.lines[0].end_byte == 7);
+  lyric_view_clear(&view);
+
+  /* Same without reveal_only (word mode in fullscreen): still one line. */
+  params.reveal_only = false;
+  assert(lyric_view_build(&lb, utf8, 450, &params, &view));
+  assert(view.line_count == 1);
+  assert(view.first_line == 1);
+  assert(view.lines[0].start_byte == 4 && view.lines[0].end_byte == 7);
+  lyric_view_clear(&view);
+
+  free(utf8);
+  lb_free(&lb);
+}
+
+static void test_coroll_with_reveal_only(void) {
+  LyricBuffer lb;
+  build(&lb, "abc\ndef");
+  lb.coroll = true;
+  /* Line one performed early, line two performed late: out of time order is
+   * normal for a take and must not confuse the view. */
+  lb.items[0].corrected_time_ms = 100;
+  lb.items[1].corrected_time_ms = 900;
+  lb.items[2].corrected_time_ms = 950;
+  lb.items[3].corrected_time_ms = 200;
+  lb.items[4].corrected_time_ms = 500;
+  lb.items[5].corrected_time_ms = 600;
+  lb.items[6].corrected_time_ms = 700;
+  char *utf8 = lb_to_utf8(&lb);
+
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = 2;
+  params.reveal_only = true;
+  LyricView view;
+
+  /* At t=300 only "a" and "d" are due; the count is 2, not a prefix. */
+  assert(lyric_view_build(&lb, utf8, 300, &params, &view));
+  assert(view.reveal_only);
+  assert(!view.complete);
+  /* The highlighted character is the most recent one due, which is "d". */
+  assert(view.highlight_index == 3);
+  lyric_view_clear(&view);
+
+  /* Once everything is due the view reports completion even though the times
+   * were not in text order. */
+  assert(lyric_view_build(&lb, utf8, 10000, &params, &view));
+  assert(view.complete);
+  lyric_view_clear(&view);
+
+  free(utf8);
+  lb_free(&lb);
+}
+
+/* The caret across a line break. This is the arithmetic the renderer uses to
+ * decide which line the caret is on, and it used to skip the newline: after
+ * pressing Enter the caret stayed on the finished line, so the user could not
+ * see where they were. */
+static void test_caret_crosses_line_break(void) {
+  LyricBuffer lb;
+  build(&lb, "abc\ndef\nghi");
+  lb.coroll = true;
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = 3;
+  LyricView view;
+  const size_t kCharsPerLine = 3;
+  const size_t kLineStride = 4; /* three characters and the newline */
+
+  /* While typing line 1, the caret is on line 1. */
+  for (size_t typed = 0; typed <= kCharsPerLine; typed++) {
+    assert(lyric_view_build(&lb, utf8, 0, &params, &view));
+    const LyricCaretLine l0 = lyric_view_caret_line(&view, 0, typed, utf8);
+    assert(l0.on_this_line);
+    assert(l0.typed_on_line == typed);
+    assert(l0.ends_with_newline);
+    /* Line 2 has no caret yet. */
+    assert(!lyric_view_caret_line(&view, 1, typed, utf8).on_this_line);
+    lyric_view_clear(&view);
+  }
+
+  /* The Enter is typed: the cursor has crossed and the caret must move to the
+   * start of line 2. This is the case that was broken. */
+  {
+    const size_t typed = kLineStride;
+    assert(lyric_view_build(&lb, utf8, 0, &params, &view));
+    const LyricCaretLine l0 = lyric_view_caret_line(&view, 0, typed, utf8);
+    assert(!l0.on_this_line); /* the caret has left line 1 */
+    const LyricCaretLine l1 = lyric_view_caret_line(&view, 1, typed, utf8);
+    assert(l1.on_this_line);   /* and arrived at the start of line 2 */
+    assert(l1.typed_on_line == 0);
+    lyric_view_clear(&view);
+  }
+
+  /* Midway through line 2. */
+  {
+    const size_t typed = kLineStride + 2;
+    assert(lyric_view_build(&lb, utf8, 0, &params, &view));
+    assert(!lyric_view_caret_line(&view, 0, typed, utf8).on_this_line);
+    const LyricCaretLine l1 = lyric_view_caret_line(&view, 1, typed, utf8);
+    assert(l1.on_this_line);
+    assert(l1.typed_on_line == 2);
+    lyric_view_clear(&view);
+  }
+
+  /* Once scrolled, the caret must still land on the right line: earlier lines
+  are no longer visible, so their characters must still be counted. */
+  {
+    const size_t typed = 2 * kLineStride + 1; /* first char of line 3 */
+    params.max_lines = 1;
+    assert(lyric_view_build(&lb, utf8, 0, &params, &view));
+    assert(view.first_line == 2);
+    assert(view.first_char == 2 * kLineStride);
+    const LyricCaretLine visible =
+        lyric_view_caret_line(&view, 0, typed, utf8);
+    assert(visible.on_this_line);
+    assert(visible.typed_on_line == 1);
+    lyric_view_clear(&view);
+  }
+
+  free(utf8);
+  lb_free(&lb);
+}
+
+/* When earlier lines scroll off, the view must say how many characters came
+ * before the first visible one; the caret is counted from the start of the
+ * whole text. */
+static void test_coroll_first_char_when_scrolled(void) {
+  LyricBuffer lb;
+  build(&lb, "aaa\nbbb\nccc\nddd\neee");
+  lb.coroll = true;
+  for (size_t i = 0; i < 15; i++) {
+    lb.items[i].corrected_time_ms = 10;
+  }
+  for (size_t i = 15; i < lb.len; i++) {
+    lb.items[i].corrected_time_ms = INT64_MAX;
+  }
+  char *utf8 = lb_to_utf8(&lb);
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = 2;
+  LyricView view;
+  assert(lyric_view_build(&lb, utf8, 100, &params, &view));
+  assert(lyric_view_line_of_char(&lb, view.revealed_chars) == 3);
+  assert(view.first_line == 2);
+  /* Two scrolled-off lines: 3 characters + 1 newline each. */
+  assert(view.first_char == 8);
+  lyric_view_clear(&view);
+
+  params.max_lines = 5;
+  assert(lyric_view_build(&lb, utf8, 100, &params, &view));
+  assert(view.first_char == 0);
+  lyric_view_clear(&view);
+
+  free(utf8);
+  lb_free(&lb);
+}
+
 int main(void) {
   test_bytes_for_chars();
   test_line_of_char();
   test_nothing_revealed();
   test_partial_and_highlight();
+  test_word_highlight_does_not_duplicate_suffix();
+  test_word_separators_are_not_highlighted();
   test_scrolls_to_current_line();
+  test_reveal_only_hides_future_lines();
+  test_coroll_with_reveal_only();
+  test_one_line_shows_only_current();
+  test_caret_crosses_line_break();
+  test_coroll_first_char_when_scrolled();
   test_empty_buffer();
   test_utf8_lines();
   return 0;

@@ -1,0 +1,334 @@
+#undef NDEBUG /* asserts must stay active in every build type */
+
+#include "core/coroll.h"
+#include "core/lrc.h"
+#include "core/lyric_buffer.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void parse_into(const char *src, Lrc *lrc) {
+  lrc_init(lrc);
+  assert(lrc_parse(src, lrc));
+}
+
+/* The text of the take, as the user sees it. */
+static char *take_text(const CoRoll *cr) {
+  return lb_to_utf8(&cr->text);
+}
+
+static char *typed_text(const CoRoll *cr) {
+  LyricBuffer out;
+  lb_init(&out);
+  assert(coroll_result(cr, &out));
+  char *s = lb_to_utf8(&out);
+  lb_free(&out);
+  return s;
+}
+
+/* The take is the whole .lrc text, present from the very start. */
+static void test_text_is_fixed_and_present(void) {
+  Lrc lrc;
+  parse_into("[00:10.00]one two\n[00:20.00]three\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+
+  char *text = take_text(&cr);
+  assert(strcmp(text, "one two\nthree") == 0);
+  free(text);
+  assert(cr.cursor == 0);
+  assert(!cr.complete);
+  assert(coroll_line_count(&cr) == 2);
+  assert(coroll_line_of_cursor(&cr) == 1);
+
+  /* Nothing is typed yet, so nothing is stored. */
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "") == 0);
+  free(typed);
+
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* The whole point: a press lands whenever it comes. The .lrc times are not
+ * gates. Pressing at t=0 works; pressing at t=999999 works. */
+static void test_press_any_time(void) {
+  Lrc lrc;
+  parse_into("[00:10.00]ab\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+
+  /* Before the line's own stamp, which used to be refused. */
+  assert(coroll_press(&cr, 0));
+  assert(cr.cursor == 1);
+  assert(cr.chars[0].time_ms == 0);
+
+  /* Far after it. */
+  assert(coroll_press(&cr, 999999));
+  assert(cr.cursor == 2);
+  assert(cr.chars[1].time_ms == 999999);
+  assert(cr.complete);
+
+  /* Nothing left to type. */
+  assert(!coroll_press(&cr, 1000000));
+
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* The characters come from the file, in file order, never from the keyboard. */
+static void test_keys_do_not_decide_the_letters(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]xyz\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  /* Presses carry no letter at all; they only say "now". */
+  for (int i = 0; i < 3; i++) {
+    assert(coroll_press(&cr, 100 * i));
+  }
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "xyz") == 0);
+  free(typed);
+  char *whole = take_text(&cr);
+  assert(strcmp(whole, "xyz") == 0);
+  free(whole);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* Enter is part of the text and can be pressed like any other character. */
+static void test_enter_is_typed(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]ab\n[00:05.00]cd\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  char *text = take_text(&cr);
+  assert(strcmp(text, "ab\ncd") == 0);
+  free(text);
+
+  assert(coroll_press(&cr, 100)); /* a */
+  assert(coroll_press(&cr, 200)); /* b */
+  assert(cr.text.items[cr.cursor].codepoint == '\n');
+  assert(coroll_press(&cr, 300)); /* the Enter */
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "ab\n") == 0);
+  free(typed);
+  /* The line counter follows what was typed. */
+  assert(coroll_line_of_cursor(&cr) == 2);
+
+  assert(coroll_press(&cr, 400)); /* c */
+  assert(!cr.complete);
+  assert(coroll_press(&cr, 500)); /* d */
+  assert(cr.complete);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* Nothing is ever filled in for the user: the take is exactly what was
+ * typed, even if that is one character. */
+static void test_no_auto_fill(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]abcdef\n[00:01.00]ghij\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(coroll_press(&cr, 500));
+  assert(!cr.complete);
+
+  /* Time passing places nothing. */
+  for (int t = 0; t < 60000; t += 1000) {
+    assert(!coroll_tick(&cr, t));
+  }
+  assert(cr.cursor == 1);
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "a") == 0);
+  free(typed);
+
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* Backspace takes the last character back, including after completion. */
+static void test_backspace(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]abc\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(!coroll_backspace(&cr)); /* nothing typed yet */
+
+  assert(coroll_press(&cr, 10));
+  assert(coroll_press(&cr, 20));
+  assert(coroll_press(&cr, 30));
+  assert(cr.complete);
+
+  assert(coroll_backspace(&cr));
+  assert(!cr.complete);
+  assert(cr.cursor == 2);
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "ab") == 0);
+  free(typed);
+
+  /* Typing again lands at the new time. */
+  assert(coroll_press(&cr, 77));
+  assert(cr.chars[2].time_ms == 77);
+
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* A take that outlives the song collapses the remainder to the end, so the
+ * stored result never runs past the audio and still starts where it should. */
+static void test_finish_collapses_to_the_end(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]abcd\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(coroll_press(&cr, 100));
+  assert(coroll_press(&cr, 200));
+  coroll_finish(&cr, 5000);
+  assert(cr.complete);
+  assert(cr.cursor == 4);
+  assert(cr.chars[0].time_ms == 100);
+  assert(cr.chars[1].time_ms == 200);
+  assert(cr.chars[2].time_ms == 5000);
+  assert(cr.chars[3].time_ms == 5000);
+
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "abcd") == 0);
+  free(typed);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* Pressing ahead of the audio keeps the real times: a fast typist is stored
+ * at the pace they actually typed, not dragged out to the song. */
+static void test_types_ahead_of_the_song(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]abcd\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(coroll_press(&cr, 100));
+  assert(coroll_press(&cr, 150));
+  assert(coroll_press(&cr, 200));
+  assert(coroll_press(&cr, 250));
+  assert(cr.complete);
+  coroll_finish(&cr, 60000); /* finishing later must not move them */
+  assert(cr.chars[0].time_ms == 100);
+  assert(cr.chars[1].time_ms == 150);
+  assert(cr.chars[2].time_ms == 200);
+  assert(cr.chars[3].time_ms == 250);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* The stored buffer is the typed prefix with its own times, and reads back
+ * through a fresh buffer (what the DB round-trip does). */
+static void test_result_round_trip(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]ab\n[00:03.00]cd\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(coroll_press(&cr, 40));
+  assert(coroll_press(&cr, 80));
+  assert(coroll_press(&cr, 120));
+  assert(coroll_press(&cr, 160));
+  assert(coroll_press(&cr, 200));
+
+  LyricBuffer out;
+  lb_init(&out);
+  assert(coroll_result(&cr, &out));
+  /* "ab\ncd" is five characters: the Enter is one of them. */
+  assert(out.len == 5);
+  assert(out.items[2].codepoint == '\n');
+  assert(out.coroll);
+  assert(out.items[0].corrected_time_ms == 40);
+  assert(out.items[3].corrected_time_ms == 160);
+  assert(out.items[4].corrected_time_ms == 200);
+
+  /* A reopened take re-initialised from those letters keeps the same words. */
+  CoRoll again;
+  assert(coroll_begin_text(&again, &out));
+  char *text = take_text(&again);
+  assert(strcmp(text, "ab\ncd") == 0);
+  free(text);
+  assert(again.cursor == 0);
+
+  coroll_free(&again);
+  lb_free(&out);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* Restarting keeps the words and drops the timing. */
+static void test_restart_from_text(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]two words\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(coroll_press(&cr, 10));
+  assert(coroll_press(&cr, 20));
+
+  CoRoll fresh;
+  assert(coroll_begin_text(&fresh, &cr.text));
+  assert(fresh.cursor == 0);
+  assert(!fresh.complete);
+  char *text = take_text(&fresh);
+  assert(strcmp(text, "two words") == 0);
+  free(text);
+
+  coroll_free(&fresh);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+static void test_empty_input_is_refused(void) {
+  Lrc lrc;
+  lrc_init(&lrc);
+  CoRoll cr;
+  assert(!coroll_begin(&cr, &lrc));
+  assert(!coroll_begin(&cr, NULL));
+  LyricBuffer empty;
+  lb_init(&empty);
+  assert(!coroll_begin_text(&cr, &empty));
+  lb_free(&empty);
+  lrc_free(&lrc);
+}
+
+/* Multi-byte text: the character count is code points, not bytes, and the
+ * typed prefix never splits one. */
+static void test_utf8_text(void) {
+  Lrc lrc;
+  parse_into("[00:00.00]é ü\n", &lrc);
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  char *text = take_text(&cr);
+  assert(strcmp(text, "é ü") == 0);
+  free(text);
+  /* é, space, ü = 3 code points. */
+  assert(cr.text.len == 3);
+
+  assert(coroll_press(&cr, 10));
+  char *typed = typed_text(&cr);
+  assert(strcmp(typed, "é") == 0);
+  free(typed);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+int main(void) {
+  test_text_is_fixed_and_present();
+  test_press_any_time();
+  test_keys_do_not_decide_the_letters();
+  test_enter_is_typed();
+  test_no_auto_fill();
+  test_backspace();
+  test_finish_collapses_to_the_end();
+  test_types_ahead_of_the_song();
+  test_result_round_trip();
+  test_restart_from_text();
+  test_empty_input_is_refused();
+  test_utf8_text();
+  printf("ok\n");
+  return 0;
+}

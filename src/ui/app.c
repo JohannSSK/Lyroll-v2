@@ -3,10 +3,10 @@
 #include "audio/audio.h"
 #include "db/db.h"
 #include "library/library.h"
-#include "settings/settings.h"
 #include "timing/timing.h"
+#include "settings/settings.h"
 #include "ui/editor.h"
-#include "ui/settings_window.h"
+#include "ui/settings_dialog.h"
 #include "ui/song_list.h"
 
 #include <string.h>
@@ -22,14 +22,29 @@ struct App {
   Library *library;
   Audio *audio;
 
-  AppSettings settings;
-  char *settings_path;
-  char *settings_error; /* set when the file existed but could not be read */
-  SettingsWindow *settings_window;
-
+  SettingsDialog *settings_dialog;
+  LyrollSettings settings;
+  GtkWidget *coroll_badge; /* shown while the open song is a CoRoll take */
   char *open_song_id;
   char *db_error;
 };
+
+static void app_set_view_mode(App *self, bool view_mode) {
+  if (view_mode && !editor_has_song(self->editor)) {
+    return;
+  }
+  if (editor_is_view_mode(self->editor) == view_mode) {
+    return;
+  }
+
+  editor_set_view_mode(self->editor, view_mode);
+  gtk_widget_set_visible(song_list_widget(self->song_list), !view_mode);
+  if (view_mode) {
+    gtk_window_fullscreen(GTK_WINDOW(self->window));
+  } else {
+    gtk_window_unfullscreen(GTK_WINDOW(self->window));
+  }
+}
 
 Editor *app_editor(App *self) {
   g_return_val_if_fail(self != NULL, NULL);
@@ -65,6 +80,7 @@ void app_open_song(App *self, const char *song_id) {
   if (self->open_song_id != NULL && strcmp(self->open_song_id, song_id) == 0) {
     return;
   }
+  app_set_view_mode(self, false);
   /* Persist the previous song before letting go of it. */
   if (editor_has_song(self->editor)) {
     (void)editor_save(self->editor);
@@ -82,6 +98,10 @@ void app_open_song(App *self, const char *song_id) {
   song_record_clear(&song);
 
   song_list_select(self->song_list, song_id);
+  if (self->coroll_badge != NULL) {
+    gtk_widget_set_visible(self->coroll_badge,
+                           editor_is_coroll(self->editor));
+  }
   if (!opened) {
     /* The editor already explained why; keep the selection so the user can
      * see which song failed. */
@@ -153,23 +173,158 @@ static void on_import_requested(void *user_data) {
   g_object_unref(dialog);
 }
 
-static void remove_song(App *self, const char *song_id) {
-  GError *remove_error = NULL;
-  if (!library_remove(self->library, song_id, &remove_error)) {
-    GtkAlertDialog *alert =
-        gtk_alert_dialog_new("Remove failed: %s",
-                             remove_error != NULL ? remove_error->message
-                                                  : "unknown error");
-    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
-    g_object_unref(alert);
-    g_clear_error(&remove_error);
+/* ---- CoRoll: importing an .lrc --------------------------------------- */
+
+/* The song whose text is about to be replaced, held across the async confirm
+ * and file dialogs. The user can switch songs while a dialog is open, so the
+ * target is captured when the action starts and never read from App state. */
+typedef struct {
+  App *app; /* borrowed; the dialogs are cancelled before the app goes away */
+  char *song_id;
+} CorollImport;
+
+static void coroll_import_free(CorollImport *imp) {
+  if (imp == NULL) {
     return;
   }
-  if (self->open_song_id != NULL && strcmp(self->open_song_id, song_id) == 0) {
-    editor_close_song(self->editor);
-    g_clear_pointer(&self->open_song_id, g_free);
+  g_free(imp->song_id);
+  g_free(imp);
+}
+
+static void on_lrc_chosen(GObject *source, GAsyncResult *result,
+                          gpointer user_data) {
+  CorollImport *imp = user_data;
+  App *self = imp->app;
+  GError *error = NULL;
+  GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result,
+                                            &error);
+  if (file == NULL) {
+    g_clear_error(&error);
+    coroll_import_free(imp);
+    return;
   }
-  app_refresh_library(self);
+  char *path = g_file_get_path(file);
+  g_object_unref(file);
+
+  bool ok = false;
+  if (path != NULL) {
+    /* The take belongs to the song the user picked, even if they have moved
+     * on. Open it first so the editor has the right buffer and audio. */
+    if (imp->song_id != NULL &&
+        (self->open_song_id == NULL ||
+         strcmp(self->open_song_id, imp->song_id) != 0)) {
+      app_open_song(self, imp->song_id);
+    }
+    ok = editor_coroll_load(self->editor, path);
+  }
+  g_free(path);
+  if (ok) {
+    if (self->coroll_badge != NULL) {
+      gtk_widget_set_visible(self->coroll_badge, TRUE);
+    }
+    /* The file chooser had focus and closing it leaves focus nowhere useful;
+     * a take that starts without keys reaching the editor is useless. */
+    editor_focus_text(self->editor);
+  }
+
+  if (!ok) {
+    /* Say why: a chooser that returns a path the sandbox cannot read is the
+     * difference between "this file is bad" and "this file is unreachable". */
+    const char *why = editor_last_error(self->editor);
+    char *msg = (why != NULL && why[0] != '\0')
+                    ? g_strdup(why)
+                    : g_strdup("That file could not be used as the lyrics for "
+                               "this song.");
+    GtkAlertDialog *alert = gtk_alert_dialog_new("%s", msg);
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+    g_free(msg);
+  }
+  coroll_import_free(imp);
+}
+
+static void choose_lrc_file(CorollImport *imp) {
+  App *self = imp->app;
+  GtkFileDialog *dialog = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dialog, "Choose the .lrc for CoRoll");
+  GtkFileFilter *filter = gtk_file_filter_new();
+  gtk_file_filter_set_name(filter, "LRC lyrics");
+  gtk_file_filter_add_pattern(filter, "*.lrc");
+  gtk_file_filter_add_pattern(filter, "*.LRC");
+  gtk_file_filter_add_mime_type(filter, "text/plain");
+  GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+  g_list_store_append(filters, filter);
+  gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+  gtk_file_dialog_set_default_filter(dialog, filter);
+  gtk_file_dialog_open(dialog, GTK_WINDOW(self->window), NULL,
+                       on_lrc_chosen, imp);
+  g_object_unref(filters);
+  g_object_unref(filter);
+  g_object_unref(dialog);
+}
+
+static void on_lrc_replace_confirmed(GObject *source, GAsyncResult *result,
+                                     gpointer user_data) {
+  CorollImport *imp = user_data;
+  GError *error = NULL;
+  const int choice =
+      gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, &error);
+  g_clear_error(&error);
+  if (choice != 1) {
+    coroll_import_free(imp);
+    return;
+  }
+  choose_lrc_file(imp);
+}
+
+/* Start a CoRoll take on the open song. The .lrc replaces its letters, so the
+ * user confirms first unless the song is empty. */
+static void on_coroll_import_requested(App *self) {
+  if (!editor_has_song(self->editor)) {
+    GtkAlertDialog *alert = gtk_alert_dialog_new(
+        "Open a song first, then import its .lrc to perform it in CoRoll.");
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+    return;
+  }
+
+  CorollImport *imp = g_new0(CorollImport, 1);
+  imp->app = self;
+  imp->song_id = g_strdup(editor_song_id(self->editor));
+
+  const LyricBuffer *lb = editor_buffer(self->editor);
+  if (lb == NULL || lb->len == 0) {
+    /* Nothing to lose: skip the confirmation. */
+    choose_lrc_file(imp);
+    return;
+  }
+
+  GtkAlertDialog *alert = gtk_alert_dialog_new(
+      "CoRoll replaces this song's current lyrics with the text of an .lrc. "
+      "You will then perform only the timing: every key you press places the "
+      "next character.");
+  const char *buttons[] = {"Cancel", "Choose .lrc…", NULL};
+  gtk_alert_dialog_set_buttons(alert, buttons);
+  gtk_alert_dialog_set_cancel_button(alert, 0);
+  gtk_alert_dialog_set_default_button(alert, 1);
+  gtk_alert_dialog_choose(alert, GTK_WINDOW(self->window), NULL,
+                          on_lrc_replace_confirmed, imp);
+  g_object_unref(alert);
+}
+
+static void on_coroll_restart_requested(App *self) {
+  if (!editor_coroll_active(self->editor)) {
+    return;
+  }
+  editor_coroll_restart(self->editor);
+  editor_focus_text(self->editor);
+}
+
+static void on_coroll_exit_requested(App *self) {
+  if (!editor_is_coroll(self->editor)) {
+    return;
+  }
+  editor_coroll_exit(self->editor);
 }
 
 static void on_remove_confirmed(GObject *source, GAsyncResult *result,
@@ -180,7 +335,24 @@ static void on_remove_confirmed(GObject *source, GAsyncResult *result,
                                                     result, &error);
   const char *song_id = g_object_get_data(source, "song-id");
   if (choice == 1 && song_id != NULL) {
-    remove_song(self, song_id);
+    GError *remove_error = NULL;
+    if (!library_remove(self->library, song_id, &remove_error)) {
+      GtkAlertDialog *alert =
+          gtk_alert_dialog_new("Remove failed: %s",
+                               remove_error != NULL ? remove_error->message
+                                                    : "unknown error");
+      gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+      g_object_unref(alert);
+      g_clear_error(&remove_error);
+      return;
+    }
+    if (self->open_song_id != NULL &&
+        strcmp(self->open_song_id, song_id) == 0) {
+      app_set_view_mode(self, false);
+      editor_close_song(self->editor);
+      g_clear_pointer(&self->open_song_id, g_free);
+    }
+    app_refresh_library(self);
   }
   g_clear_error(&error);
 }
@@ -189,11 +361,6 @@ static void on_remove_requested(void *user_data, const char *song_id) {
   App *self = user_data;
   SongRecord song = {0};
   if (db_get_song(self->db, song_id, &song) != DB_OK) {
-    song_record_clear(&song);
-    return;
-  }
-  if (!self->settings.confirm_remove) {
-    remove_song(self, song_id);
     song_record_clear(&song);
     return;
   }
@@ -224,24 +391,87 @@ static void on_editor_dirty(void *user_data) {
   }
 }
 
+/* ---- settings -------------------------------------------------------- */
+
+/* Push the stored settings into every pane. Safe before a song is open: the
+ * editor remembers the values for the next one. */
+static void apply_settings(App *self) {
+  editor_apply_settings(self->editor, &self->settings);
+}
+
+static void close_settings_dialog(App *self) {
+  if (self->settings_dialog == NULL) {
+    return;
+  }
+  GtkWidget *dialog = settings_dialog_widget(self->settings_dialog);
+  if (dialog != NULL) {
+    gtk_window_close(GTK_WINDOW(dialog));
+  }
+}
+
+static void on_settings_apply(void *user_data, const LyrollSettings *values) {
+  App *self = user_data;
+
+  const LyrollSettings previous = self->settings;
+  self->settings = *values;
+  apply_settings(self);
+  if (!db_save_settings(self->db, &self->settings)) {
+    /* Put the panes back the way they were so what the user sees matches
+     * what is stored. The page stays open and says why. */
+    self->settings = previous;
+    apply_settings(self);
+    settings_dialog_set_error(self->settings_dialog,
+                              "The settings could not be saved.");
+    return;
+  }
+  close_settings_dialog(self);
+}
+
+static void on_settings_requested(App *self) {
+  if (self->settings_dialog != NULL) {
+    settings_dialog_set_values(self->settings_dialog, &self->settings);
+    settings_dialog_present(self->settings_dialog);
+    return;
+  }
+  self->settings_dialog =
+      settings_dialog_new(GTK_WINDOW(self->window), &self->settings);
+  settings_dialog_set_apply_callback(self->settings_dialog, on_settings_apply,
+                                     self);
+  settings_dialog_present(self->settings_dialog);
+}
+
+static void load_settings(App *self) {
+  self->settings = settings_defaults();
+  if (self->db == NULL) {
+    return;
+  }
+  LyrollSettings stored;
+  if (!db_load_settings(self->db, &stored)) {
+    return;
+  }
+  /* db_load_settings clamps; write back when the file disagreed so the
+   * repaired values are what the next start reads. */
+  if (settings_clamp(&stored)) {
+    (void)db_save_settings(self->db, &stored);
+  }
+  self->settings = stored;
+}
+
 /* ---- window ---------------------------------------------------------- */
 
-/* Called by the Settings window on every change. Applies the new values to
- * the editor and saves them, so nothing waits for a "Save" press. */
-static void on_settings_changed(const AppSettings *settings, void *user_data) {
+static gboolean on_window_key_pressed(GtkEventControllerKey *controller,
+                                      guint keyval, guint keycode,
+                                      GdkModifierType state,
+                                      gpointer user_data) {
+  (void)controller;
+  (void)keycode;
+  (void)state;
   App *self = user_data;
-  self->settings = *settings;
-  editor_apply_settings(self->editor, &self->settings);
-
-  GError *error = NULL;
-  if (!settings_save(&self->settings, self->settings_path, &error)) {
-    GtkAlertDialog *alert = gtk_alert_dialog_new(
-        "Could not save settings: %s",
-        error != NULL ? error->message : "unknown error");
-    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
-    g_object_unref(alert);
-    g_clear_error(&error);
+  if (keyval == GDK_KEY_Escape && editor_is_view_mode(self->editor)) {
+    app_set_view_mode(self, false);
+    return GDK_EVENT_STOP;
   }
+  return GDK_EVENT_PROPAGATE;
 }
 
 static gboolean on_close_requested(GtkWindow *window, gpointer user_data) {
@@ -255,38 +485,29 @@ static gboolean on_close_requested(GtkWindow *window, gpointer user_data) {
 
 static void add_actions(App *self) {
   static const gchar *const app_shortcuts[][2] = {
-      {"settings", "<primary>comma"},
       {"save", "<primary>s"},
       {"toggle-play", "<primary>space"},
       {"rate-slower", "<primary>Down"},
       {"rate-faster", "<primary>Up"},
       {"back", "<primary>Left"},
       {"forward", "<primary>Right"},
+      {"import", "<primary>o"},
+      {"remove", "<primary><shift>Delete"},
+      {"clear-letters", "<primary><shift>BackSpace"},
+      {"toggle-granularity", "<primary>g"},
+      {"coroll", "<primary>l"},
+      {"coroll-restart", "<primary>r"},
+      {"settings", "<primary>comma"},
+      {"toggle-view-mode", "F11"},
       {NULL, NULL},
   };
   for (size_t i = 0; app_shortcuts[i][0] != NULL; i++) {
     const char *name = app_shortcuts[i][0];
     const char *accels[] = {app_shortcuts[i][1], NULL};
-    gtk_application_set_accels_for_action(self->gtk_app,
-                                          g_strdup_printf("win.%s", name),
-                                          accels);
+    char *action = g_strdup_printf("win.%s", name);
+    gtk_application_set_accels_for_action(self->gtk_app, action, accels);
+    g_free(action);
   }
-}
-
-static void open_settings(App *self) {
-  settings_window_show(self->settings_window);
-}
-
-static void on_settings_action(GSimpleAction *action, GVariant *param,
-                               gpointer user_data) {
-  (void)action;
-  (void)param;
-  open_settings(user_data);
-}
-
-static void on_settings_clicked(GtkButton *button, gpointer user_data) {
-  (void)button;
-  open_settings(user_data);
 }
 
 static void on_save_action(GSimpleAction *action, GVariant *param,
@@ -323,14 +544,91 @@ static void on_back_action(GSimpleAction *action, GVariant *param,
                            gpointer user_data) {
   (void)action;
   (void)param;
-  editor_skip(((App *)user_data)->editor, -1);
+  editor_seek_relative(((App *)user_data)->editor, -5000);
 }
 
 static void on_forward_action(GSimpleAction *action, GVariant *param,
                               gpointer user_data) {
   (void)action;
   (void)param;
-  editor_skip(((App *)user_data)->editor, 1);
+  editor_seek_relative(((App *)user_data)->editor, 5000);
+}
+
+static void on_import_action(GSimpleAction *action, GVariant *param,
+                             gpointer user_data) {
+  (void)action;
+  (void)param;
+  App *self = user_data;
+  if (!editor_is_view_mode(self->editor)) {
+    on_import_requested(self);
+  }
+}
+
+static void on_remove_action(GSimpleAction *action, GVariant *param,
+                             gpointer user_data) {
+  (void)action;
+  (void)param;
+  App *self = user_data;
+  if (editor_is_view_mode(self->editor)) {
+    return;
+  }
+  const char *song_id = song_list_selected_id(self->song_list);
+  if (song_id != NULL) {
+    on_remove_requested(self, song_id);
+  }
+}
+
+static void on_clear_letters_action(GSimpleAction *action, GVariant *param,
+                                    gpointer user_data) {
+  (void)action;
+  (void)param;
+  App *self = user_data;
+  if (!editor_is_view_mode(self->editor)) {
+    editor_clear_letters(self->editor);
+  }
+}
+
+static void on_toggle_granularity_action(GSimpleAction *action, GVariant *param,
+                                         gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_toggle_granularity(((App *)user_data)->editor);
+}
+
+static void on_coroll_action(GSimpleAction *action, GVariant *param,
+                             gpointer user_data) {
+  (void)action;
+  (void)param;
+  on_coroll_import_requested(user_data);
+}
+
+static void on_coroll_restart_action(GSimpleAction *action, GVariant *param,
+                                     gpointer user_data) {
+  (void)action;
+  (void)param;
+  on_coroll_restart_requested(user_data);
+}
+
+static void on_coroll_exit_action(GSimpleAction *action, GVariant *param,
+                                  gpointer user_data) {
+  (void)action;
+  (void)param;
+  on_coroll_exit_requested(user_data);
+}
+
+static void on_settings_action(GSimpleAction *action, GVariant *param,
+                               gpointer user_data) {
+  (void)action;
+  (void)param;
+  on_settings_requested(user_data);
+}
+
+static void on_toggle_view_mode_action(GSimpleAction *action, GVariant *param,
+                                       gpointer user_data) {
+  (void)action;
+  (void)param;
+  App *self = user_data;
+  app_set_view_mode(self, !editor_is_view_mode(self->editor));
 }
 
 static void install_window_actions(App *self) {
@@ -343,7 +641,16 @@ static void install_window_actions(App *self) {
       {.name = "rate-faster", .activate = on_faster_action},
       {.name = "back", .activate = on_back_action},
       {.name = "forward", .activate = on_forward_action},
+      {.name = "import", .activate = on_import_action},
+      {.name = "remove", .activate = on_remove_action},
+      {.name = "clear-letters", .activate = on_clear_letters_action},
+      {.name = "toggle-granularity",
+       .activate = on_toggle_granularity_action},
+      {.name = "coroll", .activate = on_coroll_action},
+      {.name = "coroll-restart", .activate = on_coroll_restart_action},
+      {.name = "coroll-exit", .activate = on_coroll_exit_action},
       {.name = "settings", .activate = on_settings_action},
+      {.name = "toggle-view-mode", .activate = on_toggle_view_mode_action},
   };
   /* Actions belong to the window so they only fire while it has focus. */
   GSimpleActionGroup *group = g_simple_action_group_new();
@@ -375,19 +682,8 @@ App *app_new(GtkApplication *gtk_app) {
   song_list_set_callbacks(self->song_list, on_song_selected,
                           on_import_requested, on_remove_requested, self);
 
-  self->settings_path = settings_default_path();
-  GError *settings_load_error = NULL;
-  if (!settings_load(self->settings_path, &self->settings,
-                     &settings_load_error)) {
-    self->settings_error = g_strdup_printf(
-        "Settings could not be read, so the defaults are in use: %s",
-        settings_load_error->message);
-    g_clear_error(&settings_load_error);
-  }
-
   self->editor = editor_new(self->audio, self->library, self->db);
   editor_set_dirty_callback(self->editor, on_editor_dirty, self);
-  editor_apply_settings(self->editor, &self->settings);
 
   self->split = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
   gtk_paned_set_start_child(GTK_PANED(self->split),
@@ -400,25 +696,56 @@ App *app_new(GtkApplication *gtk_app) {
   self->window = gtk_application_window_new(gtk_app);
   gtk_window_set_title(GTK_WINDOW(self->window), "Lyroll");
   gtk_window_set_default_size(GTK_WINDOW(self->window), 1080, 640);
+
+  /* The settings button lives in the title bar so it is reachable with no
+   * song open, which is exactly when the defaults matter. */
+  GtkWidget *header = gtk_header_bar_new();
+
+  /* CoRoll lives next to Settings and is always visible, so the mode can be
+   * discovered without opening a menu. The badge tells the user which mode
+   * the open song is in. */
+  self->coroll_badge = gtk_label_new("CoRoll");
+  gtk_widget_add_css_class(self->coroll_badge, "caption");
+  gtk_widget_add_css_class(self->coroll_badge, "accent");
+  gtk_widget_set_tooltip_text(
+      self->coroll_badge,
+      "This song is in CoRoll: its text is fixed and you perform the timing");
+  gtk_widget_set_visible(self->coroll_badge, FALSE);
+
+  GtkWidget *coroll_button = gtk_button_new_with_label("CoRoll…");
+  gtk_widget_set_tooltip_text(
+      coroll_button,
+      "Perform an .lrc: import its text, then hit keys in time (Ctrl+L)");
+  gtk_widget_add_css_class(coroll_button, "flat");
+  g_signal_connect_swapped(coroll_button, "clicked",
+                           G_CALLBACK(on_coroll_import_requested), self);
+  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), coroll_button);
+  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), self->coroll_badge);
+
+  GtkWidget *settings_button =
+      gtk_button_new_from_icon_name("preferences-system-symbolic");
+  gtk_widget_set_tooltip_text(settings_button, "Settings (Ctrl+,)");
+  gtk_widget_add_css_class(settings_button, "flat");
+  g_signal_connect_swapped(settings_button, "clicked",
+                           G_CALLBACK(on_settings_requested), self);
+  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), settings_button);
+  gtk_window_set_titlebar(GTK_WINDOW(self->window), header);
   gtk_window_set_child(GTK_WINDOW(self->window), self->split);
   g_signal_connect(self->window, "close-request",
                    G_CALLBACK(on_close_requested), self);
-
-  /* Header bar with the Settings menu button. */
-  GtkWidget *header = gtk_header_bar_new();
-  GtkWidget *settings_button =
-      gtk_button_new_from_icon_name("emblem-system-symbolic");
-  gtk_widget_set_tooltip_text(settings_button, "Settings (Ctrl+,)");
-  g_signal_connect(settings_button, "clicked", G_CALLBACK(on_settings_clicked),
-                   self);
-  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), settings_button);
-  gtk_window_set_titlebar(GTK_WINDOW(self->window), header);
-
-  self->settings_window = settings_window_new(
-      GTK_WINDOW(self->window), &self->settings, on_settings_changed, self);
+  GtkEventController *view_keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(view_keys, GTK_PHASE_CAPTURE);
+  g_signal_connect(view_keys, "key-pressed",
+                   G_CALLBACK(on_window_key_pressed), self);
+  gtk_widget_add_controller(self->window, view_keys);
 
   install_window_actions(self);
   add_actions(self);
+
+  /* After every pane exists so the first frame already uses the saved
+   * values. */
+  load_settings(self);
+  apply_settings(self);
 
   if (self->db_error != NULL) {
     song_list_set_placeholder(self->song_list, self->db_error);
@@ -431,12 +758,6 @@ App *app_new(GtkApplication *gtk_app) {
   }
 
   gtk_window_present(GTK_WINDOW(self->window));
-  if (self->settings_error != NULL) {
-    GtkAlertDialog *alert =
-        gtk_alert_dialog_new("%s", self->settings_error);
-    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
-    g_object_unref(alert);
-  }
   return self;
 }
 
@@ -447,8 +768,11 @@ void app_free(App *self) {
   if (editor_has_song(self->editor)) {
     (void)editor_save(self->editor);
   }
+  if (self->settings_dialog != NULL) {
+    settings_dialog_free(self->settings_dialog);
+    self->settings_dialog = NULL;
+  }
   editor_free(self->editor);
-  settings_window_free(self->settings_window);
   song_list_free(self->song_list);
   if (self->audio != NULL) {
     audio_free(self->audio);
@@ -461,8 +785,6 @@ void app_free(App *self) {
   }
   g_free(self->open_song_id);
   g_free(self->db_error);
-  g_free(self->settings_path);
-  g_free(self->settings_error);
   g_free(self);
 }
 

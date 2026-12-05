@@ -3,15 +3,15 @@
 #include <math.h>
 #include <string.h>
 
+#include "core/coroll.h"
+#include "core/lrc.h"
 #include "settings/settings.h"
 #include "ui/lyric_render.h"
-
-/* Playback rates offered by the UI (settings_rate_steps). Down to 0.25x so
- * there is room to type along, up to 2x so a long song can be skimmed while
- * checking that letters land where they should. GStreamer's scaletempo handles
- * both directions. */
-static const double *const RATES = settings_rate_steps;
-static const unsigned RATE_COUNT = SETTINGS_RATE_COUNT;
+/* Playback rates offered by the UI. Down to 0.25x so there is room to type
+ * along, up to 2x so a long song can be skimmed while checking that letters
+ * land where they should. GStreamer's scaletempo handles both directions. */
+static const double RATES[] = {0.25, 0.33, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
+static const unsigned RATE_COUNT = G_N_ELEMENTS(RATES);
 
 /* Writers of a "slower" report assume below-natural speed. The automatic
  * letters/words switch keys off this, not off an exact 1.0 comparison. */
@@ -21,12 +21,23 @@ static const unsigned RATE_COUNT = SETTINGS_RATE_COUNT;
  * without waking the CPU pointlessly. */
 #define TICK_MS 33
 
+/* Coalesce scrubber motion into one flushing seek after the user pauses. */
+#define SCALE_SEEK_DELAY_MS 100
+#define VIEW_FONT_SIZE 48.0
+/* Fullscreen shows only the line being sung: no lines above it. */
+#define VIEW_MAX_LINES 1
+
 struct Editor {
   Audio *audio;     /* borrowed */
   Library *library; /* borrowed */
   Db *db;           /* borrowed */
 
   GtkWidget *root;
+  GtkWidget *header;
+  GtkWidget *transport;
+  GtkWidget *scale_box;
+  GtkWidget *stage;
+  GtkWidget *footer;
   GtkWidget *lyric_area; /* LyricRender's GtkWidget */
   LyricRender *render;
 
@@ -35,34 +46,45 @@ struct Editor {
   GtkWidget *time_label;
   GtkWidget *position_scale;
   GtkWidget *play_button;
-  GtkWidget *back_button;
-  GtkWidget *forward_button;
   GtkWidget *rate_label;
   GtkWidget *save_label;
   GtkWidget *granularity_button;
+  GtkWidget *view_button;
   GtkWidget *empty_state;
 
   LyricBuffer buffer;
   TimingParams timing;
+  double font_size;  /* as chosen in Settings */
+  size_t max_lines;  /* as chosen in Settings */
+  double default_rate; /* rate every song starts at */
   char *song_id;
   char *song_title;
   LyrollTimeMs duration_ms;
-  bool seeking; /* guards the position slider while the user drags */
-  /* True while sync_status moves the slider. The slider's value-changed
-   * handler must not treat that as a user seek: doing so issues a flushing
-   * seek ~30 times a second, which cuts the audio up. */
+  bool seeking; /* true while a scrubber seek is pending */
+  LyrollTimeMs pending_seek_ms;
+  guint seek_timeout_id;
+  /* True while sync_status moves the slider. Programmatic updates must not
+   * be mistaken for user seeks. */
   bool syncing_scale;
-  AppSettings settings; /* the last applied preferences */
   bool granularity_pinned; /* the user chose it; do not follow the rate */
   LyrollGranularity granularity;
+  bool view_mode;
   bool dirty;
   bool ticking; /* the audio tick is installed on our behalf */
   unsigned tick_count;
   char last_error[256];
 
+  /* CoRoll: the text is fixed by an .lrc and the user performs only the
+   * timing. `take` is non-NULL exactly while a take is live. */
+  CoRoll *take;
+  bool coroll_mode; /* the open song is performed in CoRoll */
+  char *lrc_name;   /* file name, for the header */
+
   EditorDirtyFn dirty_fn;
   void *dirty_data;
 };
+
+static void editor_update_render_params(Editor *self);
 
 /* ---- helpers --------------------------------------------------------- */
 
@@ -103,6 +125,8 @@ static void mark_dirty(Editor *self) {
 
 static void push_render_buffer(Editor *self) {
   lyric_render_set_buffer(self->render, &self->buffer);
+  lyric_render_set_writing(self->render,
+                           self->view_mode && self->buffer.coroll);
 }
 
 /* ---- status ---------------------------------------------------------- */
@@ -149,6 +173,29 @@ void editor_sync_status(Editor *self) {
       text = g_strdup_printf("Audio error: %s", err);
     } else if (self->last_error[0] != '\0') {
       text = g_strdup(self->last_error);
+    } else if (self->take != NULL) {
+      const size_t typed = self->take->cursor;
+      const size_t total = self->take->text.len;
+      if (self->take->complete) {
+        text = g_strdup_printf(
+            "CoRoll · line %zu of %zu · all %zu typed · Save keeps it",
+            coroll_line_of_cursor(self->take),
+            coroll_line_count(self->take), total);
+      } else if (typed == 0) {
+        text = g_strdup(playing
+                            ? "CoRoll — type the words at your own pace."
+                            : "CoRoll — press Play for the song, or just "
+                              "type.");
+      } else {
+        text = g_strdup_printf(
+            "CoRoll · line %zu of %zu · %zu / %zu typed",
+            coroll_line_of_cursor(self->take),
+            coroll_line_count(self->take), typed, total);
+      }
+    } else if (self->coroll_mode) {
+      const char *name = self->lrc_name != NULL ? self->lrc_name : "an .lrc";
+      text = g_strdup_printf(
+          "CoRoll song · import its .lrc again to perform it (was %s)", name);
     } else if (self->buffer.len == 0) {
       text = g_strdup(playing
                           ? "Listening — type the lyrics as you hear them."
@@ -196,6 +243,11 @@ void editor_toggle_play(Editor *self) {
   } else {
     self->last_error[0] = '\0';
   }
+  /* Starting a take moves focus back to the lyrics: the Play button was just
+   * clicked, and CoRoll listens on the editor, not on the toolbar. */
+  if (ok && editor_coroll_active(self)) {
+    gtk_widget_grab_focus(self->lyric_area);
+  }
   editor_sync_status(self);
 }
 
@@ -207,60 +259,6 @@ void editor_seek_relative(Editor *self, LyrollTimeMs delta_ms) {
   const LyrollTimeMs target = audio_song_ms(self->audio) + delta_ms;
   const LyrollTimeMs clamped = target < 0 ? 0 : target;
   (void)audio_seek_ms(self->audio, clamped);
-  editor_sync_status(self);
-}
-
-void editor_skip(Editor *self, int direction) {
-  g_return_if_fail(self != NULL);
-  const LyrollTimeMs step =
-      (LyrollTimeMs)self->settings.skip_seconds * 1000;
-  editor_seek_relative(self, direction < 0 ? -step : step);
-}
-
-void editor_apply_settings(Editor *self, const AppSettings *settings) {
-  g_return_if_fail(self != NULL && settings != NULL);
-  AppSettings next = *settings;
-  settings_clamp(&next);
-  const int old_offset = self->settings.timing_offset_ms;
-  self->settings = next;
-  self->timing.offset_ms = next.timing_offset_ms;
-  lyric_render_set_font_size(self->render, next.lyric_font_size);
-
-  /* The skip buttons name their distance, so they follow the setting. */
-  char *back = g_strdup_printf("« %ds", next.skip_seconds);
-  char *forward = g_strdup_printf("%ds »", next.skip_seconds);
-  gtk_button_set_label(GTK_BUTTON(self->back_button), back);
-  gtk_button_set_label(GTK_BUTTON(self->forward_button), forward);
-  g_free(back);
-  g_free(forward);
-  char *back_tip = g_strdup_printf("Back %d seconds (Ctrl+Left)",
-                                   next.skip_seconds);
-  char *forward_tip = g_strdup_printf("Forward %d seconds (Ctrl+Right)",
-                                      next.skip_seconds);
-  gtk_widget_set_tooltip_text(self->back_button, back_tip);
-  gtk_widget_set_tooltip_text(self->forward_button, forward_tip);
-  g_free(back_tip);
-  g_free(forward_tip);
-
-  /* A new offset re-times the letters already typed. Raw times are kept, so
-   * this is exact and repeatable (see timing.h). */
-  if (editor_has_song(self) && old_offset != next.timing_offset_ms) {
-    timing_apply(&self->buffer, &self->timing);
-    push_render_buffer(self);
-    mark_dirty(self);
-  }
-
-  if (next.highlight == SETTINGS_HIGHLIGHT_AUTO) {
-    self->granularity_pinned = false;
-    editor_set_granularity(self, audio_get_rate(self->audio) >= 0.99
-                                     ? LYROLL_GRANULARITY_WORD
-                                     : LYROLL_GRANULARITY_LETTER);
-  } else {
-    self->granularity_pinned = true;
-    editor_set_granularity(self, next.highlight == SETTINGS_HIGHLIGHT_WORDS
-                                     ? LYROLL_GRANULARITY_WORD
-                                     : LYROLL_GRANULARITY_LETTER);
-  }
   editor_sync_status(self);
 }
 
@@ -336,21 +334,108 @@ void editor_type_codepoint(Editor *self, uint32_t codepoint) {
   editor_sync_status(self);
 }
 
+void editor_apply_settings(Editor *self, const LyrollSettings *settings) {
+  g_return_if_fail(self != NULL && settings != NULL);
+
+  LyrollSettings s = *settings;
+  (void)settings_clamp(&s);
+
+  /* The offset is the only setting that changes existing letters: recompute
+   * from raw_time_ms so repeated retuning never drifts. */
+  if (self->timing.offset_ms != s.timing_offset_ms) {
+    self->timing.offset_ms = s.timing_offset_ms;
+    (void)timing_apply(&self->buffer, &self->timing);
+    if (self->song_id != NULL) {
+      push_render_buffer(self);
+      mark_dirty(self);
+    }
+  }
+
+  if (self->font_size != s.editor_font_size) {
+    self->font_size = s.editor_font_size;
+    lyric_render_set_font_size(
+        self->render, self->view_mode ? VIEW_FONT_SIZE : self->font_size);
+  }
+  if (self->max_lines != s.lyric_max_lines) {
+    self->max_lines = s.lyric_max_lines;
+    editor_update_render_params(self);
+  }
+
+  /* The rate takes effect on the next song; changing it mid-take would jar
+   * playback without moving any letter. */
+  self->default_rate = s.default_rate;
+}
+
+double editor_font_size(const Editor *self) {
+  g_return_val_if_fail(self != NULL, SETTINGS_DEFAULT_EDITOR_FONT);
+  return self->font_size;
+}
+
 LyrollGranularity editor_granularity(const Editor *self) {
   g_return_val_if_fail(self != NULL, LYROLL_GRANULARITY_LETTER);
   return self->granularity;
 }
 
+static void editor_update_render_params(Editor *self) {
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = self->view_mode ? VIEW_MAX_LINES : self->max_lines;
+  params.granularity = self->granularity;
+  params.reveal_only = self->view_mode &&
+                       self->granularity == LYROLL_GRANULARITY_LETTER;
+  /* A CoRoll take in fullscreen is a writing view: only the typed text, as if
+   * it were being written. */
+  lyric_render_set_writing(self->render,
+                           self->view_mode && self->buffer.coroll);
+  lyric_render_set_params(self->render, &params);
+}
+
 void editor_set_granularity(Editor *self, LyrollGranularity granularity) {
   g_return_if_fail(self != NULL);
   self->granularity = granularity;
-  lyric_render_set_granularity(self->render, granularity);
+  editor_update_render_params(self);
   if (self->granularity_button != NULL) {
     gtk_button_set_label(GTK_BUTTON(self->granularity_button),
                          granularity == LYROLL_GRANULARITY_WORD ? "Words"
                                                                 : "Letters");
   }
   gtk_widget_queue_draw(self->lyric_area);
+}
+
+void editor_set_view_mode(Editor *self, bool view_mode) {
+  g_return_if_fail(self != NULL);
+  if (self->view_mode == view_mode) {
+    return;
+  }
+  self->view_mode = view_mode;
+  gtk_widget_set_visible(self->header, !view_mode);
+  gtk_widget_set_visible(self->transport, !view_mode);
+  gtk_widget_set_visible(self->scale_box, !view_mode);
+  gtk_widget_set_visible(self->footer, !view_mode);
+  gtk_widget_set_margin_start(self->stage, view_mode ? 0 : 12);
+  gtk_widget_set_margin_end(self->stage, view_mode ? 0 : 12);
+  lyric_render_set_font_size(
+      self->render, view_mode ? VIEW_FONT_SIZE : self->font_size);
+  lyric_render_set_empty_text(
+      self->render,
+      view_mode ? "No timed lyrics yet."
+                : "No letters yet. Press Play, then type.");
+  editor_update_render_params(self);
+  gtk_widget_grab_focus(self->lyric_area);
+  gtk_widget_queue_draw(self->lyric_area);
+}
+
+bool editor_is_view_mode(const Editor *self) {
+  g_return_val_if_fail(self != NULL, false);
+  return self->view_mode;
+}
+
+void editor_toggle_granularity(Editor *self) {
+  g_return_if_fail(self != NULL);
+  self->granularity_pinned = true;
+  editor_set_granularity(
+      self, self->granularity == LYROLL_GRANULARITY_WORD
+                ? LYROLL_GRANULARITY_LETTER
+                : LYROLL_GRANULARITY_WORD);
 }
 
 void editor_backspace(Editor *self) {
@@ -363,6 +448,271 @@ void editor_backspace(Editor *self) {
     mark_dirty(self);
     editor_sync_status(self);
   }
+}
+
+/* ---- CoRoll ---------------------------------------------------------- */
+
+void editor_coroll_stop(Editor *self) {
+  if (self == NULL) {
+    return;
+  }
+  if (self->take != NULL) {
+    coroll_free(self->take);
+    g_free(self->take);
+    self->take = NULL;
+  }
+}
+
+bool editor_coroll_active(const Editor *self) {
+  return self != NULL && self->take != NULL;
+}
+
+bool editor_is_coroll(const Editor *self) {
+  return self != NULL && self->coroll_mode;
+}
+
+const char *editor_coroll_source(const Editor *self) {
+  if (self == NULL || self->take == NULL || self->lrc_name == NULL) {
+    return NULL;
+  }
+  return self->lrc_name;
+}
+
+/* Replace the buffer with the take, fully timed, as it stands. */
+static void coroll_push(Editor *self) {
+  if (self->take == NULL) {
+    return;
+  }
+  /* What is drawn is the full .lrc text as ghost text, so the user can see
+   * what to type; the renderer paints the typed characters over it. What is
+   * stored is only the typed prefix, built on save. */
+  LyricBuffer ghost;
+  lb_init(&ghost);
+  size_t i = 0;
+  for (; i < self->take->text.len; i++) {
+    if (!lb_push(&ghost, self->take->text.items[i].codepoint, 0)) {
+      lb_free(&ghost);
+      return;
+    }
+  }
+  ghost.coroll = true;
+  /* The renderer counts how much to paint over the ghost by time, but a take
+   * has no useful times on screen: what it should paint over is exactly what
+   * has been typed. Stamp the typed prefix at time 0 and leave the rest
+   * unreachable, so `revealed_chars` follows the cursor. */
+  for (i = 0; i < self->take->cursor && i < ghost.len; i++) {
+    ghost.items[i].corrected_time_ms = 0;
+  }
+  for (; i < ghost.len; i++) {
+    ghost.items[i].corrected_time_ms = INT64_MAX;
+  }
+  lb_free(&self->buffer);
+  self->buffer = ghost;
+  push_render_buffer(self);
+}
+
+const char *editor_last_error(const Editor *self) {
+  if (self == NULL) {
+    return "";
+  }
+  return self->last_error;
+}
+
+bool editor_coroll_load(Editor *self, const char *lrc_path) {
+  g_return_val_if_fail(self != NULL && lrc_path != NULL, false);
+  if (!editor_has_song(self)) {
+    return false;
+  }
+
+  char *error = NULL;
+  char *text = lrc_read_file(lrc_path, &error);
+  if (text == NULL) {
+    char *msg = g_strdup_printf("Could not read the .lrc file: %s",
+                                error != NULL ? error : "unknown error");
+    g_strlcpy(self->last_error, msg, sizeof self->last_error);
+    g_free(msg);
+    editor_sync_status(self);
+    return false;
+  }
+  Lrc lrc;
+  const bool parsed = lrc_parse(text, &lrc);
+  free(text);
+  if (!parsed) {
+    g_strlcpy(self->last_error,
+              "That .lrc has no lyric lines Lyroll can read.",
+              sizeof self->last_error);
+    editor_sync_status(self);
+    return false;
+  }
+
+  CoRoll *take = g_new0(CoRoll, 1);
+  if (!coroll_begin(take, &lrc)) {
+    g_free(take);
+    lrc_free(&lrc);
+    g_strlcpy(self->last_error, "The .lrc could not be prepared.",
+              sizeof self->last_error);
+    editor_sync_status(self);
+    return false;
+  }
+  lrc_free(&lrc);
+
+  editor_coroll_stop(self);
+  self->take = take;
+  self->coroll_mode = true;
+  g_free(self->lrc_name);
+  self->lrc_name = g_path_get_basename(lrc_path);
+
+  /* Show the whole text straight away, at its anchor times: the user is
+   * performing timing, not transcribing, so the words are never a surprise. */
+  coroll_push(self);
+  self->buffer.coroll = true;
+  (void)db_set_song_coroll(self->db, self->song_id, true);
+  self->dirty = true; /* the letters are now the LRC's, so persist them */
+  mark_dirty(self);
+  self->last_error[0] = '\0';
+  editor_sync_status(self);
+  return true;
+}
+
+bool editor_coroll_key(Editor *self) {
+  if (self == NULL || !editor_has_song(self) || self->take == NULL) {
+    return false;
+  }
+  const LyrollTimeMs now = audio_song_ms(self->audio);
+  if (!coroll_press(self->take, now)) {
+    return false;
+  }
+  coroll_push(self);
+  self->dirty = true;
+  mark_dirty(self);
+  editor_sync_status(self);
+  if (self->take->complete) {
+    /* The last character is in: that is the whole take. Stop the song so the
+     * user can see nothing more is expected, and keep the real end time. */
+    (void)audio_pause(self->audio);
+    coroll_finish(self->take, now);
+    coroll_push(self);
+  }
+  return true;
+}
+
+/* Backspace inside a take un-types the last character, so a wrong key is not
+ * permanent. It is a correction, not a time. */
+bool editor_coroll_backspace(Editor *self) {
+  if (self == NULL || self->take == NULL) {
+    return false;
+  }
+  if (!coroll_backspace(self->take)) {
+    return false;
+  }
+  coroll_push(self);
+  self->dirty = true;
+  mark_dirty(self);
+  editor_sync_status(self);
+  return true;
+}
+
+bool editor_coroll_tick(Editor *self) {
+  if (self == NULL || self->take == NULL) {
+    return false;
+  }
+  const LyrollTimeMs now = audio_song_ms(self->audio);
+  const bool was_complete = self->take->complete;
+  (void)coroll_tick(self->take, now);
+  if (self->take->complete == was_complete) {
+    return false;
+  }
+  coroll_push(self);
+  self->dirty = true;
+  mark_dirty(self);
+  return true;
+}
+
+bool editor_coroll_complete(const Editor *self) {
+  return self != NULL && self->take != NULL && self->take->complete;
+}
+
+size_t editor_coroll_typed_count(const Editor *self) {
+  if (self == NULL || self->take == NULL) {
+    return 0;
+  }
+  return self->take->cursor;
+}
+
+bool editor_coroll_typed_text(const Editor *self, char **out) {
+  g_return_val_if_fail(out != NULL, false);
+  *out = NULL;
+  if (self == NULL || self->take == NULL) {
+    return false;
+  }
+  LyricBuffer typed;
+  lb_init(&typed);
+  if (!coroll_result(self->take, &typed)) {
+    lb_free(&typed);
+    return false;
+  }
+  *out = lb_to_utf8(&typed);
+  lb_free(&typed);
+  return *out != NULL;
+}
+
+void editor_focus_text(Editor *self) {
+  if (self == NULL) {
+    return;
+  }
+  gtk_widget_grab_focus(self->lyric_area);
+}
+
+bool editor_coroll_finish(Editor *self) {
+  if (self == NULL || self->take == NULL || self->take->complete) {
+    return false;
+  }
+  const LyrollTimeMs end = self->duration_ms > 0 ? self->duration_ms
+                                                 : audio_song_ms(self->audio);
+  coroll_finish(self->take, end);
+  coroll_push(self);
+  self->buffer.coroll = true;
+  self->dirty = true;
+  mark_dirty(self);
+  editor_sync_status(self);
+  return true;
+}
+
+void editor_coroll_restart(Editor *self) {
+  g_return_if_fail(self != NULL);
+  if (self->take == NULL) {
+    return;
+  }
+  /* Keep the words but drop every time, so the take can be typed again. The
+   * text is rebuilt from the take's own buffer, which is exactly the .lrc. */
+  CoRoll fresh;
+  bool ok = coroll_begin_text(&fresh, &self->take->text);
+  if (!ok) {
+    editor_coroll_stop(self);
+    return;
+  }
+  coroll_free(self->take);
+  *self->take = fresh;
+  coroll_push(self);
+  self->buffer.coroll = true;
+  self->dirty = true;
+  mark_dirty(self);
+  self->last_error[0] = '\0';
+  editor_sync_status(self);
+}
+
+void editor_coroll_exit(Editor *self) {
+  g_return_if_fail(self != NULL);
+  editor_coroll_stop(self);
+  self->coroll_mode = false;
+  g_clear_pointer(&self->lrc_name, g_free);
+  if (self->song_id != NULL) {
+    (void)db_set_song_coroll(self->db, self->song_id, false);
+  }
+  self->buffer.coroll = false;
+  push_render_buffer(self);
+  self->last_error[0] = '\0';
+  editor_sync_status(self);
 }
 
 void editor_clear_letters(Editor *self) {
@@ -397,7 +747,20 @@ bool editor_save(Editor *self) {
   if (!self->dirty) {
     return true;
   }
-  if (!db_save_letters(self->db, self->song_id, &self->buffer)) {
+  /* What is stored is the typed prefix, not the ghost text on screen. */
+  LyricBuffer stored;
+  lb_init(&stored);
+  const LyricBuffer *to_store = &self->buffer;
+  if (self->take != NULL) {
+    if (!coroll_result(self->take, &stored)) {
+      lb_free(&stored);
+      return false;
+    }
+    to_store = &stored;
+  }
+  const bool ok = db_save_letters(self->db, self->song_id, to_store);
+  lb_free(&stored);
+  if (!ok) {
     if (self->save_label != NULL) {
       gtk_label_set_text(GTK_LABEL(self->save_label), "save failed");
     }
@@ -419,12 +782,12 @@ static void on_play_clicked(GtkButton *button, gpointer user_data) {
 
 static void on_back_clicked(GtkButton *button, gpointer user_data) {
   (void)button;
-  editor_skip(user_data, -1);
+  editor_seek_relative(user_data, -5000);
 }
 
 static void on_forward_clicked(GtkButton *button, gpointer user_data) {
   (void)button;
-  editor_skip(user_data, 1);
+  editor_seek_relative(user_data, 5000);
 }
 
 static void on_slower_clicked(GtkButton *button, gpointer user_data) {
@@ -444,12 +807,7 @@ static void on_save_clicked(GtkButton *button, gpointer user_data) {
 
 static void on_granularity_clicked(GtkButton *button, gpointer user_data) {
   (void)button;
-  Editor *self = user_data;
-  self->granularity_pinned = true;
-  editor_set_granularity(
-      self, self->granularity == LYROLL_GRANULARITY_WORD
-                ? LYROLL_GRANULARITY_LETTER
-                : LYROLL_GRANULARITY_WORD);
+  editor_toggle_granularity(user_data);
 }
 
 static void on_clear_clicked(GtkButton *button, gpointer user_data) {
@@ -457,64 +815,89 @@ static void on_clear_clicked(GtkButton *button, gpointer user_data) {
   editor_clear_letters(user_data);
 }
 
+static gboolean on_scale_seek_timeout(gpointer user_data) {
+  Editor *self = user_data;
+  self->seek_timeout_id = 0;
+  self->seeking = false;
+  if (!editor_has_song(self)) {
+    return G_SOURCE_REMOVE;
+  }
+  (void)audio_seek_ms(self->audio, self->pending_seek_ms);
+  editor_sync_status(self);
+  return G_SOURCE_REMOVE;
+}
+
+static void cancel_pending_scale_seek(Editor *self) {
+  if (self->seek_timeout_id != 0) {
+    g_source_remove(self->seek_timeout_id);
+    self->seek_timeout_id = 0;
+  }
+  self->seeking = false;
+}
+
 static void on_scale_value_changed(GtkRange *range, gpointer user_data) {
   Editor *self = user_data;
-  if (self->seeking || self->syncing_scale) {
-    return; /* only a user drag seeks; the tick's own updates must not */
-  }
-  if (!editor_has_song(self) || self->duration_ms <= 0) {
+  if (self->syncing_scale || !editor_has_song(self) || self->duration_ms <= 0) {
     return;
   }
+
+  /* Keep the user's target visible while coalescing rapid slider/keyboard
+   * changes into one flushing seek. Unlike the old click gesture, this does
+   * not depend on a release signal that GTK may cancel during a drag. */
   const double frac = gtk_range_get_value(range);
-  const LyrollTimeMs target = (LyrollTimeMs)(frac * (double)self->duration_ms);
-  (void)audio_seek_ms(self->audio, target);
-  editor_sync_status(self);
-}
-
-/* Dragging must not fire a seek ten times per second; latch it. */
-static void on_scale_pressed(GtkGestureClick *gesture, int n_press, double x,
-                             double y, gpointer user_data) {
-  (void)gesture;
-  (void)n_press;
-  (void)x;
-  (void)y;
-  ((Editor *)user_data)->seeking = true;
-}
-
-static void on_scale_released(GtkGestureClick *gesture, int n_press, double x,
-                              double y, gpointer user_data) {
-  (void)gesture;
-  (void)n_press;
-  (void)x;
-  (void)y;
-  Editor *self = user_data;
-  self->seeking = false;
-  on_scale_value_changed(GTK_RANGE(self->position_scale), self);
+  self->pending_seek_ms = (LyrollTimeMs)(frac * (double)self->duration_ms);
+  self->seeking = true;
+  if (self->seek_timeout_id != 0) {
+    g_source_remove(self->seek_timeout_id);
+  }
+  self->seek_timeout_id =
+      g_timeout_add(SCALE_SEEK_DELAY_MS, on_scale_seek_timeout, self);
 }
 
 /* Typing surface: every key press that produces text becomes a letter.
  * Enter inserts a newline; Backspace deletes; Space types a space (Play/Pause
- * is the button and the <Ctrl>space accelerator). */
+ * is the button and the <Ctrl>space accelerator). Fullscreen view mode is
+ * read-only; its shortcuts propagate to the window actions. */
 static gboolean on_key_pressed(GtkEventControllerKey *controller,
                                guint keyval, guint keycode,
                                GdkModifierType state, gpointer user_data) {
   (void)controller;
   (void)keycode;
   Editor *self = user_data;
-  if (!editor_has_song(self)) {
+  if (!editor_has_song(self) || self->view_mode) {
     return GDK_EVENT_PROPAGATE;
   }
   if ((state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK)) != 0) {
     return GDK_EVENT_PROPAGATE;
   }
-  gunichar codepoint = gdk_keyval_to_unicode(keyval);
-  if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
-    codepoint = '\n';
+  /* In CoRoll the text is fixed and any key means "this character, now". The
+   * key itself does not matter, so a wrong letter is harmless, but Enter is
+   * part of the text and is accepted like any other key. Backspace takes the
+   * last one back. Modifier-only and dead keys are ignored so a stray Shift
+   * does not eat a character. */
+  if (editor_coroll_active(self)) {
+    if (keyval == GDK_KEY_BackSpace) {
+      (void)editor_coroll_backspace(self);
+      return GDK_EVENT_STOP;
+    }
+    const gunichar cp = gdk_keyval_to_unicode(keyval);
+    if (cp == 0 && keyval != GDK_KEY_space && keyval != GDK_KEY_Return &&
+        keyval != GDK_KEY_KP_Enter) {
+      return GDK_EVENT_PROPAGATE;
+    }
+    (void)editor_coroll_key(self);
+    return GDK_EVENT_STOP;
   }
+
   if (keyval == GDK_KEY_BackSpace) {
     editor_backspace(self);
     return GDK_EVENT_STOP;
   }
+  if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+    editor_type_codepoint(self, '\n');
+    return GDK_EVENT_STOP;
+  }
+  const gunichar codepoint = gdk_keyval_to_unicode(keyval);
   if (codepoint == 0 || g_unichar_iscntrl(codepoint)) {
     return GDK_EVENT_PROPAGATE;
   }
@@ -530,6 +913,9 @@ static void on_tick(LyrollTimeMs song_ms, bool position_valid,
   (void)position_valid;
   Editor *self = user_data;
   self->tick_count++;
+  if (self->take != NULL) {
+    (void)editor_coroll_tick(self);
+  }
   editor_sync_status(self);
   if (self->dirty && self->tick_count % 30 == 0) {
     editor_save(self);
@@ -546,7 +932,6 @@ static GtkWidget *make_transport(Editor *self) {
   gtk_widget_set_margin_end(bar, 12);
 
   GtkWidget *back = gtk_button_new_with_label("« 5s");
-  self->back_button = back;
   gtk_widget_set_tooltip_text(back, "Back 5 seconds (Ctrl+Left)");
   g_signal_connect(back, "clicked", G_CALLBACK(on_back_clicked), self);
   gtk_box_append(GTK_BOX(bar), back);
@@ -559,7 +944,6 @@ static GtkWidget *make_transport(Editor *self) {
   gtk_box_append(GTK_BOX(bar), self->play_button);
 
   GtkWidget *forward = gtk_button_new_with_label("5s »");
-  self->forward_button = forward;
   gtk_widget_set_tooltip_text(forward, "Forward 5 seconds (Ctrl+Right)");
   g_signal_connect(forward, "clicked", G_CALLBACK(on_forward_clicked), self);
   gtk_box_append(GTK_BOX(bar), forward);
@@ -587,8 +971,8 @@ static GtkWidget *make_transport(Editor *self) {
   self->granularity_button = gtk_button_new_with_label("Letters");
   gtk_widget_set_tooltip_text(
       self->granularity_button,
-      "Highlight a letter (typing) or a whole word (replay). Follows the "
-      "playback rate until you press it.");
+      "Letter mode reveals characters in fullscreen; word mode highlights "
+      "a whole word. Follows playback rate until pinned (Ctrl+G).");
   g_signal_connect(self->granularity_button, "clicked",
                    G_CALLBACK(on_granularity_clicked), self);
   gtk_box_append(GTK_BOX(bar), self->granularity_button);
@@ -611,92 +995,106 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
   self->library = library;
   self->db = db;
   self->timing = timing_default_params();
-  self->settings = settings_defaults();
   self->granularity = LYROLL_GRANULARITY_LETTER;
   lb_init(&self->buffer);
   self->render = lyric_render_new();
   self->lyric_area = lyric_render_widget(self->render);
-  lyric_render_set_font_size(self->render, 22.0);
+  self->font_size = SETTINGS_DEFAULT_EDITOR_FONT;
+  self->max_lines = SETTINGS_DEFAULT_EDITOR_LINES;
+  self->default_rate = SETTINGS_DEFAULT_RATE;
+  lyric_render_set_font_size(self->render, self->font_size);
+  LyricViewParams params = lyric_view_default_params();
+  params.max_lines = self->max_lines;
+  lyric_render_set_params(self->render, &params);
   gtk_widget_set_hexpand(self->lyric_area, TRUE);
   gtk_widget_set_vexpand(self->lyric_area, TRUE);
 
   self->root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
   /* Header: title, save state, display button. */
-  GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  gtk_widget_set_margin_top(header, 10);
-  gtk_widget_set_margin_bottom(header, 4);
-  gtk_widget_set_margin_start(header, 12);
-  gtk_widget_set_margin_end(header, 12);
+  self->header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_margin_top(self->header, 10);
+  gtk_widget_set_margin_bottom(self->header, 4);
+  gtk_widget_set_margin_start(self->header, 12);
+  gtk_widget_set_margin_end(self->header, 12);
   self->title_label = gtk_label_new("No song open");
   gtk_widget_add_css_class(self->title_label, "title-3");
   gtk_label_set_ellipsize(GTK_LABEL(self->title_label), PANGO_ELLIPSIZE_END);
-  gtk_box_append(GTK_BOX(header), self->title_label);
+  gtk_box_append(GTK_BOX(self->header), self->title_label);
 
   GtkWidget *header_spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_set_hexpand(header_spacer, TRUE);
-  gtk_box_append(GTK_BOX(header), header_spacer);
+  gtk_box_append(GTK_BOX(self->header), header_spacer);
 
   self->save_label = gtk_label_new("");
   gtk_widget_add_css_class(self->save_label, "dim-label");
   gtk_widget_add_css_class(self->save_label, "caption");
-  gtk_box_append(GTK_BOX(header), self->save_label);
+  gtk_box_append(GTK_BOX(self->header), self->save_label);
 
-  gtk_box_append(GTK_BOX(self->root), header);
+  gtk_box_append(GTK_BOX(self->root), self->header);
 
   /* Transport. */
-  gtk_box_append(GTK_BOX(self->root), make_transport(self));
+  self->transport = make_transport(self);
+  gtk_box_append(GTK_BOX(self->root), self->transport);
 
   /* Scrubber. */
-  GtkWidget *scale_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_set_margin_start(scale_box, 12);
-  gtk_widget_set_margin_end(scale_box, 12);
+  self->scale_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_margin_start(self->scale_box, 12);
+  gtk_widget_set_margin_end(self->scale_box, 12);
   self->position_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL,
                                                   0.0, 1.0, 0.001);
   gtk_scale_set_draw_value(GTK_SCALE(self->position_scale), FALSE);
   gtk_widget_set_hexpand(self->position_scale, TRUE);
   gtk_widget_set_sensitive(self->position_scale, FALSE);
+  gtk_widget_set_tooltip_text(
+      self->position_scale,
+      "Seek through the song. Use Ctrl+Left/Right for 5-second jumps.");
   g_signal_connect(self->position_scale, "value-changed",
                    G_CALLBACK(on_scale_value_changed), self);
-  GtkGesture *click = gtk_gesture_click_new();
-  g_signal_connect(click, "pressed", G_CALLBACK(on_scale_pressed), self);
-  g_signal_connect(click, "released", G_CALLBACK(on_scale_released), self);
-  gtk_widget_add_controller(self->position_scale, GTK_EVENT_CONTROLLER(click));
-  gtk_box_append(GTK_BOX(scale_box), self->position_scale);
-  gtk_box_append(GTK_BOX(self->root), scale_box);
+  gtk_box_append(GTK_BOX(self->scale_box), self->position_scale);
+  gtk_box_append(GTK_BOX(self->root), self->scale_box);
 
   /* The lyric stage, with an empty-state hint from the renderer. */
-  GtkWidget *stage = gtk_frame_new(NULL);
-  gtk_widget_set_margin_start(stage, 12);
-  gtk_widget_set_margin_end(stage, 12);
-  gtk_widget_set_vexpand(stage, TRUE);
-  gtk_frame_set_child(GTK_FRAME(stage), self->lyric_area);
-  gtk_box_append(GTK_BOX(self->root), stage);
+  self->stage = gtk_frame_new(NULL);
+  gtk_widget_set_margin_start(self->stage, 12);
+  gtk_widget_set_margin_end(self->stage, 12);
+  gtk_widget_set_vexpand(self->stage, TRUE);
+  gtk_frame_set_child(GTK_FRAME(self->stage), self->lyric_area);
+  gtk_box_append(GTK_BOX(self->root), self->stage);
 
-  /* Footer: capture hint, clear, save. */
-  GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  gtk_widget_set_margin_top(footer, 6);
-  gtk_widget_set_margin_bottom(footer, 10);
-  gtk_widget_set_margin_start(footer, 12);
-  gtk_widget_set_margin_end(footer, 12);
+  /* Footer: capture hint, view mode, clear, save. */
+  self->footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_margin_top(self->footer, 6);
+  gtk_widget_set_margin_bottom(self->footer, 10);
+  gtk_widget_set_margin_start(self->footer, 12);
+  gtk_widget_set_margin_end(self->footer, 12);
   self->status_label = gtk_label_new("Open a song to start.");
   gtk_widget_add_css_class(self->status_label, "dim-label");
   gtk_label_set_xalign(GTK_LABEL(self->status_label), 0.0f);
   gtk_widget_set_hexpand(self->status_label, TRUE);
   gtk_label_set_ellipsize(GTK_LABEL(self->status_label), PANGO_ELLIPSIZE_END);
-  gtk_box_append(GTK_BOX(footer), self->status_label);
+  gtk_box_append(GTK_BOX(self->footer), self->status_label);
+
+  self->view_button = gtk_button_new_with_label("Fullscreen");
+  gtk_widget_set_tooltip_text(
+      self->view_button, "Fullscreen lyric view (F11; Escape to exit)");
+  gtk_actionable_set_action_name(GTK_ACTIONABLE(self->view_button),
+                                 "win.toggle-view-mode");
+  gtk_widget_set_sensitive(self->view_button, FALSE);
+  gtk_box_append(GTK_BOX(self->footer), self->view_button);
 
   GtkWidget *clear = gtk_button_new_with_label("Clear letters");
-  gtk_widget_set_tooltip_text(clear, "Delete every letter of this song");
+  gtk_widget_set_tooltip_text(
+      clear, "Delete every letter of this song (Ctrl+Shift+Backspace)");
   g_signal_connect(clear, "clicked", G_CALLBACK(on_clear_clicked), self);
-  gtk_box_append(GTK_BOX(footer), clear);
+  gtk_box_append(GTK_BOX(self->footer), clear);
 
   GtkWidget *save = gtk_button_new_with_label("Save");
   gtk_widget_add_css_class(save, "suggested-action");
   gtk_widget_set_tooltip_text(save, "Save now (Ctrl+S)");
   g_signal_connect(save, "clicked", G_CALLBACK(on_save_clicked), self);
-  gtk_box_append(GTK_BOX(footer), save);
-  gtk_box_append(GTK_BOX(self->root), footer);
+  gtk_box_append(GTK_BOX(self->footer), save);
+  gtk_box_append(GTK_BOX(self->root), self->footer);
 
   /* Keep initial focus in the editor, then capture keys at its root rather
    * than only on the drawing area. Clicking Play or another editor control
@@ -715,6 +1113,7 @@ void editor_free(Editor *self) {
   if (self == NULL) {
     return;
   }
+  cancel_pending_scale_seek(self);
   if (self->ticking) {
     audio_set_tick(self->audio, 0, NULL, NULL);
   }
@@ -730,9 +1129,19 @@ GtkWidget *editor_widget(Editor *self) {
   return self->root;
 }
 
+LyricRender *editor_render(Editor *self) {
+  g_return_val_if_fail(self != NULL, NULL);
+  return self->render;
+}
+
 GtkWidget *editor_lyric_area(Editor *self) {
   g_return_val_if_fail(self != NULL, NULL);
   return self->lyric_area;
+}
+
+GtkWidget *editor_position_scale(Editor *self) {
+  g_return_val_if_fail(self != NULL, NULL);
+  return self->position_scale;
 }
 
 void editor_set_dirty_callback(Editor *self, EditorDirtyFn fn,
@@ -767,6 +1176,9 @@ static void fail_open(Editor *self, const char *message) {
   if (self->position_scale != NULL) {
     gtk_widget_set_sensitive(self->position_scale, FALSE);
   }
+  if (self->view_button != NULL) {
+    gtk_widget_set_sensitive(self->view_button, FALSE);
+  }
 }
 
 bool editor_open_song(Editor *self, const SongRecord *song) {
@@ -779,10 +1191,17 @@ bool editor_open_song(Editor *self, const SongRecord *song) {
   self->song_title = g_strdup(song->title != NULL ? song->title : "Untitled");
   self->duration_ms = song->duration_ms;
 
+  editor_coroll_stop(self);
+  self->coroll_mode = song->coroll;
+  g_clear_pointer(&self->lrc_name, g_free);
+
   if (!db_load_letters(self->db, song->id, &self->buffer)) {
     gtk_label_set_text(GTK_LABEL(self->status_label),
                        "Could not load the saved letters.");
   }
+  /* The flag is stored with the song; db_load_letters applies it, but a
+   * freshly inserted song has none yet, so fall back to the record. */
+  self->buffer.coroll = song->coroll || self->buffer.coroll;
   push_render_buffer(self);
 
   gtk_label_set_text(GTK_LABEL(self->title_label), self->song_title);
@@ -812,16 +1231,14 @@ bool editor_open_song(Editor *self, const SongRecord *song) {
     }
   }
 
-  /* Saved corrected times may predate the current offset setting. Re-time in
-   * memory; they are saved again on the next edit. */
-  timing_apply(&self->buffer, &self->timing);
-  push_render_buffer(self);
-  editor_set_rate(self, self->settings.default_rate);
-
+  gtk_widget_set_sensitive(self->view_button, TRUE);
   if (!self->ticking) {
     audio_set_tick(self->audio, TICK_MS, on_tick, self);
     self->ticking = true;
   }
+  /* Not whatever the previous song was scrubbed to. */
+  editor_set_rate(self, self->default_rate);
+
   editor_sync_status(self);
   gtk_widget_grab_focus(self->lyric_area);
   return true;
@@ -831,11 +1248,15 @@ void editor_close_song(Editor *self) {
   if (self == NULL) {
     return;
   }
+  cancel_pending_scale_seek(self);
   if (self->ticking) {
     audio_set_tick(self->audio, 0, NULL, NULL);
     self->ticking = false;
   }
   (void)audio_pause(self->audio);
+  editor_coroll_stop(self);
+  self->coroll_mode = false;
+  g_clear_pointer(&self->lrc_name, g_free);
   g_free(self->song_id);
   self->song_id = NULL;
   g_free(self->song_title);
@@ -860,6 +1281,9 @@ void editor_close_song(Editor *self) {
   if (self->position_scale != NULL) {
     gtk_widget_set_sensitive(self->position_scale, FALSE);
     gtk_range_set_value(GTK_RANGE(self->position_scale), 0.0);
+  }
+  if (self->view_button != NULL) {
+    gtk_widget_set_sensitive(self->view_button, FALSE);
   }
   if (self->play_button != NULL) {
     gtk_button_set_label(GTK_BUTTON(self->play_button), "Play");
