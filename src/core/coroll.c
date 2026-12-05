@@ -73,6 +73,43 @@ bool coroll_press(CoRoll *cr, LyrollTimeMs now_ms) {
   return true;
 }
 
+static bool is_word_separator(uint32_t codepoint) {
+  return (codepoint >= 0x09 && codepoint <= 0x0D) || codepoint == 0x20 ||
+         codepoint == 0x85 || codepoint == 0xA0 || codepoint == 0x1680 ||
+         (codepoint >= 0x2000 && codepoint <= 0x200A) ||
+         codepoint == 0x2028 || codepoint == 0x2029 ||
+         codepoint == 0x202F || codepoint == 0x205F || codepoint == 0x3000;
+}
+
+bool coroll_press_word(CoRoll *cr, LyrollTimeMs now_ms) {
+  if (cr == NULL || cr->complete || cr->cursor >= cr->text.len) {
+    return false;
+  }
+
+  /* If the cursor is between words, take the separators with the next word so
+   * it ends up ready for the word after that. A trailing separator with no
+   * word after it is left for a regular key press. */
+  size_t end = cr->cursor;
+  while (end < cr->text.len &&
+         is_word_separator(cr->text.items[end].codepoint)) {
+    end++;
+  }
+  if (end == cr->text.len) {
+    return false;
+  }
+  while (end < cr->text.len &&
+         !is_word_separator(cr->text.items[end].codepoint)) {
+    end++;
+  }
+
+  while (cr->cursor < end) {
+    if (!coroll_press(cr, now_ms)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool coroll_backspace(CoRoll *cr) {
   if (cr == NULL || cr->cursor == 0) {
     return false;

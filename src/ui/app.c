@@ -304,8 +304,8 @@ static void on_coroll_import_requested(App *self) {
 
   GtkAlertDialog *alert = gtk_alert_dialog_new(
       "CoRoll replaces this song's current lyrics with the text of an .lrc. "
-      "You will then perform only the timing: every key you press places the "
-      "next character.");
+      "You will then perform only the timing: every key places the next "
+      "character, while Alt+Right completes a whole word.");
   const char *buttons[] = {"Cancel", "Choose .lrc…", NULL};
   gtk_alert_dialog_set_buttons(alert, buttons);
   gtk_alert_dialog_set_cancel_button(alert, 0);
@@ -762,7 +762,7 @@ App *app_new(GtkApplication *gtk_app) {
   GtkWidget *coroll_button = gtk_button_new_with_label("CoRoll…");
   gtk_widget_set_tooltip_text(
       coroll_button,
-      "Perform an .lrc: import its text, then hit keys in time (Ctrl+L)");
+      "Perform an .lrc in time (Ctrl+L); Alt+Right completes a whole word");
   gtk_widget_add_css_class(coroll_button, "flat");
   /* Give it real width: a 42 px target next to the window controls is easy to
    * miss and easy to hit by accident. */

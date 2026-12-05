@@ -614,6 +614,17 @@ static void test_coroll_take(void) {
   /* The whole text is what gets drawn, so the user can see what to type. */
   assert(lb->len == strlen("hold the line\nand then let go"));
 
+  /* Alt+Right completes the current word at once. Restart so the one-key
+   * behavior below still starts from an empty take. */
+  assert(editor_send_key(ed, GDK_KEY_Right, GDK_ALT_MASK));
+  assert(editor_coroll_typed_count(ed) == 4);
+  char *word = NULL;
+  assert(editor_coroll_typed_text(ed, &word));
+  assert(strcmp(word, "hold") == 0);
+  free(word);
+  editor_coroll_restart(ed);
+  assert(editor_coroll_typed_count(ed) == 0);
+
   /* The song has not started; a press still lands. That is the whole point:
    * you type at your own pace, whenever you like. */
   assert(editor_coroll_key(ed));
@@ -829,11 +840,15 @@ static void test_coroll_fullscreen_writes(void) {
   assert(editor_is_view_mode(ed));
   assert(lyric_render_get_writing(editor_render(ed)));
 
-  /* Typing still works there, and the screen still holds the whole text so a
-   * half-written line is the only thing drawn. */
-  for (int i = 0; i < 5; i++) {
-    assert(editor_coroll_key(ed));
-  }
+  /* Alt+Right completes the first word instantly, even in the fullscreen
+   * writing view. A regular key then types the separating space. */
+  assert(editor_send_key(ed, GDK_KEY_Right, GDK_ALT_MASK));
+  assert(editor_coroll_typed_count(ed) == 4);
+  char *typed_word = NULL;
+  assert(editor_coroll_typed_text(ed, &typed_word));
+  assert(strcmp(typed_word, "hold") == 0);
+  free(typed_word);
+  assert(editor_coroll_key(ed));
   assert(editor_coroll_typed_count(ed) == 5);
 
   /* Leaving fullscreen goes back to the typing test. */

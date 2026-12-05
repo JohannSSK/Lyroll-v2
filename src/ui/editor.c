@@ -197,9 +197,10 @@ void editor_sync_status(Editor *self) {
             coroll_line_count(self->take), total);
       } else if (typed == 0) {
         text = g_strdup(playing
-                            ? "CoRoll — type the words at your own pace."
-                            : "CoRoll — press Play for the song, or just "
-                              "type.");
+                            ? "CoRoll — type at your own pace; Alt+Right "
+                              "completes a word."
+                            : "CoRoll — press Play or type; Alt+Right "
+                              "completes a word.");
       } else {
         text = g_strdup_printf(
             "CoRoll · line %zu of %zu · %zu / %zu typed",
@@ -627,12 +628,14 @@ bool editor_coroll_load(Editor *self, const char *lrc_path) {
   return true;
 }
 
-bool editor_coroll_key(Editor *self) {
+static bool editor_coroll_advance(Editor *self, bool whole_word) {
   if (self == NULL || !editor_has_song(self) || self->take == NULL) {
     return false;
   }
   const LyrollTimeMs now = audio_song_ms(self->audio);
-  if (!coroll_press(self->take, now)) {
+  const bool advanced = whole_word ? coroll_press_word(self->take, now)
+                                   : coroll_press(self->take, now);
+  if (!advanced) {
     return false;
   }
   coroll_push(self);
@@ -647,6 +650,14 @@ bool editor_coroll_key(Editor *self) {
     coroll_push(self);
   }
   return true;
+}
+
+bool editor_coroll_key(Editor *self) {
+  return editor_coroll_advance(self, false);
+}
+
+bool editor_coroll_word(Editor *self) {
+  return editor_coroll_advance(self, true);
 }
 
 /* Backspace inside a take un-types the last character, so a wrong key is not
@@ -935,7 +946,16 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller,
   (void)controller;
   (void)keycode;
   Editor *self = user_data;
-  if (!editor_has_song(self) || self->view_mode) {
+  if (!editor_has_song(self)) {
+    return GDK_EVENT_PROPAGATE;
+  }
+  if (editor_coroll_active(self) && keyval == GDK_KEY_Right &&
+      (state & GDK_ALT_MASK) != 0 &&
+      (state & (GDK_CONTROL_MASK | GDK_SUPER_MASK)) == 0) {
+    (void)editor_coroll_word(self);
+    return GDK_EVENT_STOP;
+  }
+  if (self->view_mode) {
     return GDK_EVENT_PROPAGATE;
   }
   if ((state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK)) != 0) {

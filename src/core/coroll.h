@@ -11,15 +11,15 @@
 /* CoRoll: a typing test over the lyrics.
  *
  * An .lrc supplies the words, drawn as faint "ghost" text on screen. The user
- * types on top of them at whatever speed they like; every character is placed
- * at the song time its key was pressed. Enter is part of the text and can also
- * be pressed at any moment.
+ * types on top of them at whatever speed they like; each character is placed
+ * at the song time of its key press, or the Alt+Right word-completion press.
+ * Enter is part of the text and can also be pressed at any moment.
  *
  * There are no windows and no gating: a press always lands on the next
- * character, whenever it comes. Nothing is ever filled in for the user, so the
- * take is exactly what was typed. If the song ends first, the song time simply
- * stops moving and the rest of the take collapses to that final moment, so the
- * result still starts on time and never runs past the audio.
+ * character, whenever it comes. Alt+Right can explicitly complete the current
+ * or next whole word at once; no other text is filled in. If the song ends
+ * first, the song time simply stops moving and the rest of the take collapses
+ * to that final moment, so the result never runs past the audio.
  *
  * Pure C: no GTK, GStreamer, SQLite or GLib. The editor feeds it song time and
  * key presses; tests drive it with no audio at all. */
@@ -66,6 +66,11 @@ void coroll_free(CoRoll *cr);
  * and whichever character it is (including '\n'). It is never refused. Returns
  * false only when there is nothing left to type. */
 bool coroll_press(CoRoll *cr, LyrollTimeMs now_ms);
+
+/* Alt+Right in the editor: complete the rest of the current word, or skip
+ * intervening whitespace and complete the next word. The consumed characters
+ * share `now_ms`. Returns false when there is no word left to complete. */
+bool coroll_press_word(CoRoll *cr, LyrollTimeMs now_ms);
 
 /* Step back: the last typed character is un-typed. Works after the take is
  * complete. Returns false when nothing has been typed. */
