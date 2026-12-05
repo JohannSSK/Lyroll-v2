@@ -1,6 +1,5 @@
 #include "ui/lyric_render.h"
 
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 

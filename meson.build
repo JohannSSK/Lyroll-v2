@@ -18,6 +18,9 @@ gio = dependency('gio-2.0')
 # include_type system: GTK's own headers must not trip our -Werror/-Wpedantic.
 gtk = dependency('gtk4', version: '>=4.10', include_type: 'system') # GtkFileDialog
 gst = dependency('gstreamer-1.0')
+# libm is needed by anything using math.h. Do not rely on a static GLib/GTK
+# .pc file pulling it in transitively: on a distro build it is not there.
+libm = meson.get_compiler('c').find_library('m', required: false)
 gst_pbutils = dependency('gstreamer-pbutils-1.0')
 sqlite = dependency('sqlite3')
 
@@ -84,7 +87,7 @@ ui_lib = static_library(
     'src/widget/lyric_widget.c',
   ],
   include_directories: inc,
-  dependencies: [gtk, glib, layer_shell],
+  dependencies: [gtk, glib, libm, layer_shell],
   link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib],
   c_args: layer_shell.found() ? ['-DLYROLL_HAVE_LAYER_SHELL=1'] : [],
 )
@@ -164,7 +167,7 @@ if get_option('tests')
     'test_editor',
     'tests/test_editor.c',
     include_directories: inc,
-    dependencies: [gtk, glib, gio, gst, gst_pbutils, sqlite],
+    dependencies: [gtk, glib, gio, gst, gst_pbutils, sqlite, libm],
     link_with: [core, render_lib, timing, db_lib, library_lib, audio_lib,
                 ui_lib],
   )
