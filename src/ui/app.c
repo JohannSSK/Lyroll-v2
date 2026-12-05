@@ -729,9 +729,11 @@ App *app_new(GtkApplication *gtk_app) {
    * so Settings is a page with real room for its sections and the header bar
    * stays put. */
   self->stack = gtk_stack_new();
+  /* No transition: the two pages have nothing in common to cross-fade
+   * between, and a transition that does not finish leaves the old page on
+   * screen while the stack already reports the new one. */
   gtk_stack_set_transition_type(GTK_STACK(self->stack),
-                                GTK_STACK_TRANSITION_TYPE_CROSSFADE);
-  gtk_stack_set_transition_duration(GTK_STACK(self->stack), 120);
+                                GTK_STACK_TRANSITION_TYPE_NONE);
   gtk_stack_add_named(GTK_STACK(self->stack), self->split, "library");
 
   self->window = gtk_application_window_new(gtk_app);
@@ -751,22 +753,33 @@ App *app_new(GtkApplication *gtk_app) {
   gtk_widget_set_tooltip_text(
       self->coroll_badge,
       "This song is in CoRoll: its text is fixed and you perform the timing");
+  /* Sits between the CoRoll button and the Settings button, so it reads as a
+   * note about the open song rather than a second button. */
+  gtk_widget_set_margin_start(self->coroll_badge, 10);
+  gtk_widget_set_margin_end(self->coroll_badge, 10);
   gtk_widget_set_visible(self->coroll_badge, FALSE);
 
-  GtkWidget *coroll_button = gtk_button_new_with_label("CoRoll");
+  GtkWidget *coroll_button = gtk_button_new_with_label("CoRoll…");
   gtk_widget_set_tooltip_text(
       coroll_button,
       "Perform an .lrc: import its text, then hit keys in time (Ctrl+L)");
   gtk_widget_add_css_class(coroll_button, "flat");
+  /* Give it real width: a 42 px target next to the window controls is easy to
+   * miss and easy to hit by accident. */
+  gtk_widget_set_size_request(coroll_button, 92, -1);
   g_signal_connect_swapped(coroll_button, "clicked",
                            G_CALLBACK(on_coroll_import_requested), self);
+  /* The badge says the open song is a CoRoll take; the ellipsis keeps the
+   * button that starts one visually distinct from it. */
   gtk_header_bar_pack_end(GTK_HEADER_BAR(header), coroll_button);
   gtk_header_bar_pack_end(GTK_HEADER_BAR(header), self->coroll_badge);
 
-  GtkWidget *settings_button =
-      gtk_button_new_from_icon_name("preferences-system-symbolic");
+  /* Labelled, not just a gear: an icon alone is 24 px and says nothing about
+   * what it opens. It also cannot be confused with the window controls. */
+  GtkWidget *settings_button = gtk_button_new_with_label("Settings…");
   gtk_widget_set_tooltip_text(settings_button, "Settings (Ctrl+,)");
   gtk_widget_add_css_class(settings_button, "flat");
+  gtk_widget_set_size_request(settings_button, 96, -1);
   g_signal_connect_swapped(settings_button, "clicked",
                            G_CALLBACK(on_settings_requested), self);
   /* Packed last, so it sits next to the window controls and stays clickable
