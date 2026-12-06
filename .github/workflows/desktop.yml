@@ -42,8 +42,10 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, sys
+          # testlog.json is JSON Lines: one object per line.
           try:
-              results = json.load(open("build/meson-logs/testlog.json"))
+              with open("build/meson-logs/testlog.json") as f:
+                  results = [json.loads(line) for line in f if line.strip()]
           except Exception as e:
               print(f"::error::cannot read testlog.json: {e}")
               sys.exit(1)
