@@ -248,3 +248,50 @@ lands letters on the beat (within tolerance), lyrics persist in SQLite and
 reload on launch, and the widget toggles on and shows the current letter.
 Everything else (animations, .lrc export, multi-monitor, better time-stretch)
 is post-v1.
+
+## Companion viewer
+
+### A second app that only receives and displays
+
+Decision: the phone app (`android/`, "Lyroll Viewer") is a native app that
+receives the lyrics of the song playing on the desktop and shows them. It does
+not play audio, edit letters, or manage the library. Not a wrapper around a web
+page, and not a port of Lyroll.
+
+Reason: the desktop is the only place where typing, timing and playback
+happen, so the phone only needs the timeline and the playhead. A read-only
+client has a small surface, and cannot corrupt a library.
+
+### Wire format is in docs/PROTOCOL.md, version 1
+
+Decision: JSON over WebSocket, with a version number and a rule that unknown
+fields and types are ignored. Both apps follow `docs/PROTOCOL.md`.
+
+### Viewer is off by default and LAN-only
+
+Decision: the desktop listens only when the user turns the viewer on, binds to
+the local network, and uses a random token shown as a QR code.
+
+Accepted risk for version 1: traffic is plain `ws://`, so anyone on the same
+network can read lyrics and the token. The desktop's settings text must say the
+viewer is for trusted networks. Encryption is a later version.
+
+### Phone keeps its own clock between updates
+
+Decision: the desktop sends the playhead about 5 times a second and on every
+change. The viewer advances the position with its monotonic clock between
+messages, and uses `seq` to discard out-of-order updates.
+
+Reason: smooth display on a slow link, without the desktop sending every frame.
+
+### Defaults chosen before the user confirmed them
+
+Minimum Android version 8.0 (API 26). App name "Lyroll Viewer". Both can change
+without touching the protocol.
+
+### Not verified
+
+No code exists yet on either side, so nothing is built or tested. The protocol
+is checked only by reading it. Each message needs a test on the desktop side,
+and the viewer needs a test against the same fixtures before the protocol is
+treated as stable.
