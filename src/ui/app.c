@@ -154,6 +154,10 @@ static void app_set_view_mode(App *self, bool view_mode) {
 
   editor_set_view_mode(self->editor, view_mode);
   gtk_widget_set_visible(song_list_widget(self->song_list), !view_mode);
+  GtkWidget *titlebar = gtk_window_get_titlebar(GTK_WINDOW(self->window));
+  if (titlebar != NULL) {
+    gtk_widget_set_visible(titlebar, !view_mode);
+  }
   if (view_mode) {
     gtk_window_fullscreen(GTK_WINDOW(self->window));
   } else {
