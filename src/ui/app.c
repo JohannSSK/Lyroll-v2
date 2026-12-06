@@ -1089,6 +1089,17 @@ static void show_viewer_window(App *self, const char *url) {
   gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
   gtk_box_append(GTK_BOX(box), hint);
 
+  /* The protocol is not encrypted (see docs/PROTOCOL.md). Say so where the
+   * code is shown, since the lyrics and the token cross the network in clear. */
+  GtkWidget *warning = gtk_label_new(
+      "Sharing is not encrypted. Anyone on this network can read the lyrics "
+      "and the code. Share only on a network you trust, such as your home "
+      "Wi-Fi, not a public one.");
+  gtk_label_set_wrap(GTK_LABEL(warning), TRUE);
+  gtk_label_set_xalign(GTK_LABEL(warning), 0.0f);
+  gtk_widget_add_css_class(warning, "warning");
+  gtk_box_append(GTK_BOX(box), warning);
+
   GtkWidget *link = gtk_label_new(url);
   gtk_label_set_selectable(GTK_LABEL(link), TRUE);
   gtk_label_set_wrap(GTK_LABEL(link), TRUE);

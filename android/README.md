@@ -40,11 +40,9 @@ on every push (`.github/workflows/viewer.yml`).
 
 ## Status
 
-Not yet built or run. The Kotlin was written without a compiler at hand: the
-Android SDK is not available in the development sandbox. The first real build
-may need small fixes. The protocol parser and pairing parser have unit tests,
-and the desktop side of the protocol is tested against real sockets
-(`tests/test_viewer.c`).
+Builds and passes its unit tests in CI (`.github/workflows/viewer.yml`, job
+`android`). The APK is attached to each run as `lyroll-viewer-debug`. Not yet
+tried on a phone with a desktop Lyroll.
 
 ## Known limits
 

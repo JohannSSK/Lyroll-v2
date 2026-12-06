@@ -43,6 +43,14 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="Use this code" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:text="The connection is not encrypted. Pair and watch only on a network you trust, such as your home Wi-Fi."
+            android:textColor="#CCFFFFFF"
+            android:textSize="14sp" />
     </LinearLayout>
 
     <!-- Shown once paired: the current line, one row, centred. -->
