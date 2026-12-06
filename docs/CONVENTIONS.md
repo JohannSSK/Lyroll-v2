@@ -32,6 +32,11 @@ fix one of them.
   GTK, so the same numbers drive the window and the display widget and can be
   tested headlessly.
 - `ui/`, `widget/`: GTK. Only these include GTK.
+- `remote/`: the phone viewer's protocol, server and feed. Depends on `core/`
+  and on POSIX sockets and threads only. No GTK, no GLib, no SQLite, no
+  `ui/` includes, so the server builds and is tested over real sockets without
+  the GTK stack. The UI calls into it; it never calls back into the UI. The
+  wire format is `docs/PROTOCOL.md`, and the phone app is `android/`.
 
 ## Errors and memory
 - Fallible functions return `bool` (or `DbStatus` where "not found" differs
@@ -64,3 +69,8 @@ fix one of them.
 - The audio tick is installed once per editor (`audio_set_tick`) and drives the
   transport, the scrubber and the lyric clock; the display widget runs its own
   small timer for the same purpose so it keeps working if the window closes.
+- The phone viewer's server runs its own threads (`src/remote/`). Those threads
+  never touch GTK or the editor. The editor publishes from the main loop with
+  `viewer_server_publish_song()` and `viewer_server_publish_playhead()`, which
+  build the message on the caller's thread and send it under the server's
+  mutex. The window polls `viewer_server_has_viewer()` on a timer.

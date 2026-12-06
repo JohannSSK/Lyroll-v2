@@ -22,6 +22,7 @@ LyrollSettings settings_defaults(void) {
       .granularity = SETTINGS_DEFAULT_GRANULARITY,
       .practice_loop = SETTINGS_DEFAULT_PRACTICE_LOOP,
       .follow_playhead = SETTINGS_DEFAULT_FOLLOW_PLAYHEAD,
+      .phone_viewer = SETTINGS_DEFAULT_PHONE_VIEWER,
   };
   return s;
 }
@@ -176,6 +177,7 @@ bool settings_clamp(LyrollSettings *s) {
   s->granularity = clamp_granularity(s->granularity);
   s->practice_loop = s->practice_loop ? true : false;
   s->follow_playhead = s->follow_playhead ? true : false;
+  s->phone_viewer = s->phone_viewer ? true : false;
   return !settings_equal(s, &before);
 }
 
@@ -196,7 +198,8 @@ bool settings_equal(const LyrollSettings *a, const LyrollSettings *b) {
          a->autosave_seconds == b->autosave_seconds &&
          a->granularity == b->granularity &&
          a->practice_loop == b->practice_loop &&
-         a->follow_playhead == b->follow_playhead;
+         a->follow_playhead == b->follow_playhead &&
+         a->phone_viewer == b->phone_viewer;
 }
 
 char *settings_offset_label(LyrollTimeMs offset_ms) {

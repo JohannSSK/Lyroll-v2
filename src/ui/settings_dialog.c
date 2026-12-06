@@ -40,6 +40,7 @@ struct SettingsDialog {
   GtkWidget *granularity_drop;
   GtkWidget *practice_loop_switch;
   GtkWidget *follow_switch;
+  GtkWidget *phone_switch;
 
   /* Everything the page builds, so the body can be handed to the window and
    * the count is testable. */
@@ -347,7 +348,29 @@ SettingsDialog *settings_dialog_new(const LyrollSettings *current) {
                  row("Song list width (px)", self->sidebar_spin));
   gtk_box_append(GTK_BOX(outer), window_section);
 
-  self->control_count = 12;
+  /* Phone viewer. Off by default. The warnings sit on the page itself, because
+   * the choice is about who can see the lyrics on the network. */
+  GtkWidget *phone = section(
+      "Phone viewer",
+      "Shows the open song's lyrics on a phone running Lyroll Viewer. Start "
+      "sharing from the window with Ctrl+Shift+V.");
+  self->phone_switch = toggle(values.phone_viewer);
+  gtk_box_append(GTK_BOX(phone),
+                 row("Allow sharing lyrics to a phone", self->phone_switch));
+  GtkWidget *phone_warning = gtk_label_new(
+      "Only the local network is used. Nothing goes over the internet, and "
+      "sharing never starts by itself.\n"
+      "The connection is plain ws://, not encrypted. Anyone on the same "
+      "network can read the lyrics and the pairing code. Use it only on a "
+      "network you trust, such as your home Wi-Fi, never on a public one.");
+  gtk_widget_add_css_class(phone_warning, "warning");
+  gtk_label_set_wrap(GTK_LABEL(phone_warning), TRUE);
+  gtk_label_set_xalign(GTK_LABEL(phone_warning), 0.0f);
+  gtk_widget_set_halign(phone_warning, GTK_ALIGN_START);
+  gtk_box_append(GTK_BOX(phone), phone_warning);
+  gtk_box_append(GTK_BOX(outer), phone);
+
+  self->control_count = 13;
 
   /* Footer: the error line, then the buttons. */
   self->error_label = gtk_label_new(NULL);
@@ -457,6 +480,8 @@ LyrollSettings settings_dialog_values(const SettingsDialog *self) {
       gtk_switch_get_active(GTK_SWITCH(self->practice_loop_switch));
   values.follow_playhead =
       gtk_switch_get_active(GTK_SWITCH(self->follow_switch));
+  values.phone_viewer =
+      gtk_switch_get_active(GTK_SWITCH(self->phone_switch));
   (void)settings_clamp(&values);
   return values;
 }
@@ -492,6 +517,7 @@ void settings_dialog_set_values(SettingsDialog *self,
   gtk_switch_set_active(GTK_SWITCH(self->practice_loop_switch),
                         v.practice_loop);
   gtk_switch_set_active(GTK_SWITCH(self->follow_switch), v.follow_playhead);
+  gtk_switch_set_active(GTK_SWITCH(self->phone_switch), v.phone_viewer);
 }
 
 size_t settings_dialog_granularity_count(const SettingsDialog *self) {

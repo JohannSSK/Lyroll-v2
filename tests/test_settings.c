@@ -153,7 +153,7 @@ static void test_db_clamps_on_write(Db *db) {
 
 static void test_schema_version_bumped(Db *db) {
   assert(db_user_version(db) == DB_SCHEMA_VERSION);
-  assert(DB_SCHEMA_VERSION == 4);
+  assert(DB_SCHEMA_VERSION == 5);
 }
 
 /* A v1 database is just songs + letters. Migrating it must keep both and add
@@ -184,7 +184,7 @@ static void test_migrate_from_v1(const char *dir) {
 
   Db *db = db_open(path);
   assert(db != NULL);
-  assert(db_user_version(db) == 4);
+  assert(db_user_version(db) == DB_SCHEMA_VERSION);
 
   /* The song and both letters survived. */
   SongRecord song = {0};
@@ -255,7 +255,7 @@ static void test_migrate_from_v2(const char *dir) {
 
   Db *db = db_open(path);
   assert(db != NULL);
-  assert(db_user_version(db) == 4);
+  assert(db_user_version(db) == DB_SCHEMA_VERSION);
 
   LyrollSettings out;
   assert(db_load_settings(db, &out));
@@ -273,6 +273,8 @@ static void test_migrate_from_v2(const char *dir) {
   assert(out.granularity == LYROLL_GRANULARITY_LETTER);
   assert(!out.practice_loop);
   assert(out.follow_playhead);
+  /* The phone viewer is opt-in: an upgrade must never switch sharing on. */
+  assert(!out.phone_viewer);
 
   db_close(db);
   g_free(path);
@@ -289,6 +291,7 @@ static void test_new_fields_round_trip(Db *db) {
   s.granularity = LYROLL_GRANULARITY_WORD;
   s.practice_loop = true;
   s.follow_playhead = false;
+  s.phone_viewer = true;
   assert(db_save_settings(db, &s));
 
   LyrollSettings out;
@@ -298,6 +301,7 @@ static void test_new_fields_round_trip(Db *db) {
   assert(out.sidebar_width == 420);
   assert(out.seek_step_ms == 1500);
   assert(out.autosave_seconds == 0);
+  assert(out.phone_viewer);
   assert(out.granularity == LYROLL_GRANULARITY_WORD);
   assert(out.practice_loop);
   assert(!out.follow_playhead);

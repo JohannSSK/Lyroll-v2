@@ -154,6 +154,12 @@ static bool migrate(sqlite3 *h) {
                        " INTEGER NOT NULL DEFAULT 1");
   }
 
+  if (ok && v < 5) {
+    /* The phone viewer is opt-in, so an existing database starts with it off. */
+    ok = exec(h, "ALTER TABLE settings ADD COLUMN phone_viewer INTEGER"
+                 " NOT NULL DEFAULT 0");
+  }
+
   ok = ok && exec(h, "PRAGMA user_version = " G_STRINGIFY(DB_SCHEMA_VERSION));
   if (!ok) {
     exec(h, "ROLLBACK");
@@ -488,7 +494,7 @@ bool db_load_settings(Db *db, LyrollSettings *out) {
                      " editor_font_size, default_rate, view_font_size,"
                      " view_max_lines, sidebar_width, seek_step_ms,"
                      " autosave_seconds, granularity, practice_loop,"
-                     " follow_playhead"
+                     " follow_playhead, phone_viewer"
                      " FROM settings WHERE id = 1");
   if (st == NULL) {
     return false;
@@ -509,6 +515,7 @@ bool db_load_settings(Db *db, LyrollSettings *out) {
     s.granularity = (LyrollGranularity)sqlite3_column_int64(st, 9);
     s.practice_loop = sqlite3_column_int64(st, 10) != 0;
     s.follow_playhead = sqlite3_column_int64(st, 11) != 0;
+    s.phone_viewer = sqlite3_column_int64(st, 12) != 0;
   } else if (rc != SQLITE_DONE) {
     sqlite3_finalize(st);
     return false;
@@ -531,8 +538,8 @@ bool db_save_settings(Db *db, const LyrollSettings *settings) {
                      " lyric_max_lines, editor_font_size, default_rate,"
                      " view_font_size, view_max_lines, sidebar_width,"
                      " seek_step_ms, autosave_seconds, granularity,"
-                     " practice_loop, follow_playhead)"
-                     " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                     " practice_loop, follow_playhead, phone_viewer)"
+                     " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                      " ON CONFLICT(id) DO UPDATE SET"
                      " timing_offset_ms = excluded.timing_offset_ms,"
                      " lyric_max_lines = excluded.lyric_max_lines,"
@@ -545,7 +552,8 @@ bool db_save_settings(Db *db, const LyrollSettings *settings) {
                      " autosave_seconds = excluded.autosave_seconds,"
                      " granularity = excluded.granularity,"
                      " practice_loop = excluded.practice_loop,"
-                     " follow_playhead = excluded.follow_playhead");
+                     " follow_playhead = excluded.follow_playhead,"
+                     " phone_viewer = excluded.phone_viewer");
   if (st == NULL) {
     return false;
   }
@@ -564,7 +572,8 @@ bool db_save_settings(Db *db, const LyrollSettings *settings) {
             sqlite3_bind_int64(st, 10, (sqlite3_int64)s.granularity) ==
                 SQLITE_OK &&
             sqlite3_bind_int64(st, 11, s.practice_loop ? 1 : 0) == SQLITE_OK &&
-            sqlite3_bind_int64(st, 12, s.follow_playhead ? 1 : 0) == SQLITE_OK;
+            sqlite3_bind_int64(st, 12, s.follow_playhead ? 1 : 0) == SQLITE_OK &&
+            sqlite3_bind_int64(st, 13, s.phone_viewer ? 1 : 0) == SQLITE_OK;
   if (ok) {
     ok = sqlite3_step(st) == SQLITE_DONE;
   }

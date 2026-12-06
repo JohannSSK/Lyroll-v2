@@ -925,6 +925,11 @@ static void on_settings_apply(void *user_data, const LyrollSettings *values) {
                               "The settings could not be saved.");
     return;
   }
+  /* Turning the phone viewer off stops a share that is already running. */
+  if (previous.phone_viewer && !self->settings.phone_viewer &&
+      self->viewer != NULL) {
+    app_viewer_stop(self);
+  }
   show_settings_page(self, false);
 }
 
@@ -1178,9 +1183,18 @@ static void on_toggle_viewer_action(GSimpleAction *action, GVariant *param,
   App *self = user_data;
   if (self->viewer != NULL) {
     app_viewer_stop(self);
-  } else {
-    app_viewer_start(self);
+    return;
   }
+  /* Off by default. Sharing is opt-in, so the shortcut points at the setting
+   * rather than opening a port. */
+  if (!self->settings.phone_viewer) {
+    show_viewer_error(self,
+                      "The phone viewer is off. Turn it on under Settings, "
+                      "in the Phone viewer section.");
+    on_settings_requested(self);
+    return;
+  }
+  app_viewer_start(self);
 }
 
 static void add_actions(App *self) {

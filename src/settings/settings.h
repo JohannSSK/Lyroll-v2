@@ -56,6 +56,12 @@ typedef struct {
   /* Nudge the scroll to follow the line being sung, rather than staying put
    * until the text runs off the bottom. */
   bool follow_playhead;
+
+  /* Show the open song's lyrics on a phone running Lyroll Viewer. Off until
+   * the user turns it on: it opens a port on the local network and sends the
+   * lyrics unencrypted, so it is opt-in. The share itself is started from the
+   * window, not from this page. */
+  bool phone_viewer;
 } LyrollSettings;
 
 /* Bounds. The dialog clamps to these and the database refuses values outside
@@ -95,6 +101,7 @@ typedef struct {
 #define SETTINGS_DEFAULT_GRANULARITY LYROLL_GRANULARITY_LETTER
 #define SETTINGS_DEFAULT_PRACTICE_LOOP false
 #define SETTINGS_DEFAULT_FOLLOW_PLAYHEAD true
+#define SETTINGS_DEFAULT_PHONE_VIEWER false
 
 LyrollSettings settings_defaults(void);
 
