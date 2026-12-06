@@ -1,0 +1,62 @@
+name: Desktop
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    # Ubuntu 24.04 ships GTK 4.14 and GLib 2.80, which meet the project's
+    # minimums (gtk4 >= 4.10, glib >= 2.76). 22.04 would not.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config build-essential \
+            libgtk-4-dev libglib2.0-dev libsqlite3-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            xvfb xauth
+
+      - name: Configure
+        run: meson setup build
+
+      - name: Compile
+        run: meson compile -C build
+
+      # Tests that build widgets need a display. xvfb-run provides one, so the
+      # editor test runs instead of being skipped (exit 77).
+      - name: Test
+        run: xvfb-run -a meson test -C build --print-errorlogs
+
+      # Meson counts a skipped test (exit 77) as passing. A skip here means a
+      # test that should run did not, so fail on it and list the results.
+      # Meson counts a skipped test (exit 77) as passing. A skip here means a
+      # test that should run did not, so fail on it. Each result is also written
+      # as an annotation, so the outcome can be read without the job log.
+      - name: Fail if any test was skipped
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          # testlog.json is JSON Lines: one object per line.
+          try:
+              with open("build/meson-logs/testlog.json") as f:
+                  results = [json.loads(line) for line in f if line.strip()]
+          except Exception as e:
+              print(f"::error::cannot read testlog.json: {e}")
+              sys.exit(1)
+          bad = []
+          for r in results:
+              name = r.get("name", "?")
+              res = r.get("result", "?")
+              print(f"::notice::{name}: {res}")
+              if res not in ("OK", "EXPECTEDFAIL"):
+                  bad.append(f"{name}={res}")
+          if bad:
+              print("::error::tests not passing: " + ", ".join(bad))
+              sys.exit(1)
+          PY

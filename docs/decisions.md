@@ -267,3 +267,90 @@ lands letters on the beat (within tolerance), lyrics persist in SQLite and
 reload on launch, and the widget toggles on and shows the current letter.
 Everything else (animations, .lrc export, multi-monitor, better time-stretch)
 is post-v1.
+
+## Companion viewer
+
+### A second app that only receives and displays
+
+Decision: the phone app (`android/`, "Lyroll Viewer") is a native app that
+receives the lyrics of the song playing on the desktop and shows them. It does
+not play audio, edit letters, or manage the library. Not a wrapper around a web
+page, and not a port of Lyroll.
+
+Reason: the desktop is the only place where typing, timing and playback
+happen, so the phone only needs the timeline and the playhead. A read-only
+client has a small surface, and cannot corrupt a library.
+
+### Wire format is in docs/PROTOCOL.md, version 1
+
+Decision: JSON over WebSocket, with a version number and a rule that unknown
+fields and types are ignored. Both apps follow `docs/PROTOCOL.md`.
+
+### Viewer is off by default and LAN-only
+
+Decision: the desktop listens only when the user turns the viewer on, binds to
+the local network, and uses a random token shown as a QR code.
+
+Accepted risk for version 1: traffic is plain `ws://`, so anyone on the same
+network can read lyrics and the token. The desktop's settings text must say the
+viewer is for trusted networks. Encryption is a later version.
+
+### Phone keeps its own clock between updates
+
+Decision: the desktop sends the playhead about 5 times a second and on every
+change. The viewer advances the position with its monotonic clock between
+messages, and uses `seq` to discard out-of-order updates.
+
+Reason: smooth display on a slow link, without the desktop sending every frame.
+
+### Defaults chosen before the user confirmed them
+
+Minimum Android version 8.0 (API 26). App name "Lyroll Viewer". Both can change
+without touching the protocol.
+
+### Not verified
+
+No code exists yet on either side, so nothing is built or tested. The protocol
+is checked only by reading it. Each message needs a test on the desktop side,
+and the viewer needs a test against the same fixtures before the protocol is
+treated as stable.
+
+### Sharing is a window and a shortcut, not a settings option (for now)
+
+Decision: Ctrl+Shift+V starts or stops sharing. The window shows the pairing code
+as a QR code, the pairing text, and whether a phone is connected. Closing the
+window stops sharing.
+
+Reason: a settings toggle would need a database schema change and a dialog
+change, which cannot be checked without a GTK build. The shortcut keeps the
+first version small and makes the pairing code visible when it is needed.
+
+Fixed port 47600, so a saved pairing keeps working. A clash shows an error.
+
+### The remote layer uses POSIX and no GLib
+
+Decision: `src/remote/` uses POSIX sockets, pthreads and a small SHA-1 and
+base64 instead of GIO's socket and HTTP pieces. The layering rule for
+`util/`, `core/` and `timing/` (stdlib only) is extended to `remote/`, which
+also stays free of GTK.
+
+Reason: it builds and runs its end-to-end test with nothing but a C compiler,
+so the protocol is checked in CI without the GTK stack. The cost is a small
+amount of socket code that GIO would otherwise supply.
+
+### Sharing copies state on each tick, not on each change
+
+Decision: the editor compares a fingerprint of the song (id, title, every letter
+and time) with the last one sent, once per 33 ms tick. Any change to the letters
+is then sent, with no hook at each edit path.
+
+Reason: the edit paths (typing, backspace, undo, redo, clear, CoRoll, reloads)
+are many and easy to miss one of. The fingerprint costs a loop over the letters
+per tick, which is small for a song.
+
+### Not verified
+
+The GTK side (editor and app) is written but has not been compiled: the GTK
+headers are not in the sandbox. The protocol, server, feed and QR code are
+built and tested here. The QR code was checked by decoding it with an
+independent decoder (zxing-cpp).

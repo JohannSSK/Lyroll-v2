@@ -2,6 +2,8 @@
 
 #include "audio/audio.h"
 #include "db/db.h"
+#include "qrcodegen.h"
+#include "remote/viewer_server.h"
 #include "library/library.h"
 #include "timing/timing.h"
 #include "settings/settings.h"
@@ -39,9 +41,18 @@ struct App {
   GtkWidget *shortcuts_box;
   char *open_song_id;
   char *db_error;
+
+  /* Lyric sharing with a phone viewer. NULL when not sharing. The window
+   * shows the pairing code; closing it stops sharing. */
+  ViewerServer *viewer;
+  GtkWidget *viewer_window;
+  GtkWidget *viewer_status;
+  guint viewer_poll_id;
+  uint8_t viewer_qr[qrcodegen_BUFFER_LEN_MAX];
 };
 
 static void show_settings_page(App *self, bool show);
+static void app_viewer_stop(App *self);
 static void app_show_report(App *self);
 static void app_show_shortcuts(App *self);
 static void app_prompt_replace_audio(App *self);
@@ -87,6 +98,7 @@ static const Shortcut SHORTCUTS[] = {
     {"clear-letters", "<primary><shift>BackSpace", "Clear all letters"},
     {"export-lrc", "<primary><shift>e", "Export timing as .lrc"},
     {"toggle-view-mode", "F11", "Fullscreen lyric view"},
+    {"toggle-viewer", "<primary><shift>v", "Share the song to the phone viewer"},
     {"shortcuts", "F1", "This list"},
     {"settings", "<primary>comma", "Settings"},
 };
@@ -989,6 +1001,177 @@ static gboolean on_close_requested(GtkWindow *window, gpointer user_data) {
   return FALSE; /* let the default handler destroy the window */
 }
 
+/* ---- lyric sharing ---------------------------------------------------- */
+
+/* The phone connects to this port on the computer's Wi-Fi address. Fixed so a
+ * saved pairing keeps working; a clash shows an error rather than a new port. */
+#define VIEWER_PORT 47600
+
+static void show_viewer_error(App *self, const char *message) {
+  GtkAlertDialog *alert = gtk_alert_dialog_new("%s", message);
+  gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+  g_object_unref(alert);
+}
+
+/* Paints the pairing code: black modules on white, with the usual quiet zone. */
+static void draw_viewer_qr(GtkDrawingArea *area, cairo_t *cr, int width,
+                           int height, gpointer user_data) {
+  (void)area;
+  const uint8_t *qr = user_data;
+  cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+  cairo_paint(cr);
+  const int size = qrcodegen_getSize(qr);
+  const int quiet = 4;
+  const double cell = (double)MIN(width, height) / (size + 2 * quiet);
+  cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+  for (int y = 0; y < size; y++) {
+    for (int x = 0; x < size; x++) {
+      if (qrcodegen_getModule(qr, x, y)) {
+        cairo_rectangle(cr, (quiet + x) * cell, (quiet + y) * cell, cell, cell);
+      }
+    }
+  }
+  cairo_fill(cr);
+}
+
+static gboolean on_viewer_poll(gpointer user_data) {
+  App *self = user_data;
+  if (self->viewer != NULL && self->viewer_status != NULL) {
+    gtk_label_set_text(
+        GTK_LABEL(self->viewer_status),
+        viewer_server_has_viewer(self->viewer)
+            ? "Connected. The phone is showing the lyrics."
+            : "Waiting for the phone. Scan the code in Lyroll Viewer.");
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void on_viewer_stop_clicked(GtkButton *button, gpointer user_data) {
+  (void)button;
+  app_viewer_stop(user_data);
+}
+
+static void on_viewer_window_destroy(GtkWidget *window, gpointer user_data) {
+  (void)window;
+  App *self = user_data;
+  self->viewer_window = NULL;
+  self->viewer_status = NULL;
+  if (self->viewer_poll_id != 0) {
+    g_source_remove(self->viewer_poll_id);
+    self->viewer_poll_id = 0;
+  }
+  /* Closing the window stops sharing. A no-op if the stop button got here
+   * first. */
+  app_viewer_stop(self);
+}
+
+static void show_viewer_window(App *self, const char *url) {
+  GtkWidget *win = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(win), "Show the lyrics on a phone");
+  gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(self->window));
+  gtk_window_set_default_size(GTK_WINDOW(win), 420, 620);
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  gtk_widget_set_margin_top(box, 16);
+  gtk_widget_set_margin_bottom(box, 16);
+  gtk_widget_set_margin_start(box, 16);
+  gtk_widget_set_margin_end(box, 16);
+
+  GtkWidget *code = gtk_drawing_area_new();
+  gtk_widget_set_size_request(code, 320, 320);
+  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(code), draw_viewer_qr,
+                                 self->viewer_qr, NULL);
+  gtk_box_append(GTK_BOX(box), code);
+
+  GtkWidget *hint = gtk_label_new(
+      "Open Lyroll Viewer on the phone and scan this code. The phone and this "
+      "computer must be on the same Wi-Fi.");
+  gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+  gtk_box_append(GTK_BOX(box), hint);
+
+  GtkWidget *link = gtk_label_new(url);
+  gtk_label_set_selectable(GTK_LABEL(link), TRUE);
+  gtk_label_set_wrap(GTK_LABEL(link), TRUE);
+  gtk_box_append(GTK_BOX(box), link);
+
+  self->viewer_status = gtk_label_new("Waiting for the phone.");
+  gtk_box_append(GTK_BOX(box), self->viewer_status);
+
+  GtkWidget *stop = gtk_button_new_with_label("Stop sharing");
+  g_signal_connect(stop, "clicked", G_CALLBACK(on_viewer_stop_clicked), self);
+  gtk_box_append(GTK_BOX(box), stop);
+
+  gtk_window_set_child(GTK_WINDOW(win), box);
+  g_signal_connect(win, "destroy", G_CALLBACK(on_viewer_window_destroy), self);
+  self->viewer_window = win;
+  self->viewer_poll_id = g_timeout_add(500, on_viewer_poll, self);
+  gtk_window_present(GTK_WINDOW(win));
+}
+
+static void app_viewer_start(App *self) {
+  char token[33];
+  if (!viewer_make_token(token)) {
+    show_viewer_error(self, "Could not make a pairing code.");
+    return;
+  }
+  char host[64];
+  if (!viewer_lan_address(host, sizeof host)) {
+    show_viewer_error(self,
+                      "No network address found. Connect to Wi-Fi and try "
+                      "again.");
+    return;
+  }
+  char err[128] = "";
+  ViewerServer *server = viewer_server_start(VIEWER_PORT, token,
+                                             g_get_host_name(), err,
+                                             sizeof err);
+  if (server == NULL) {
+    show_viewer_error(self, err);
+    return;
+  }
+  char url[256];
+  uint8_t scratch[qrcodegen_BUFFER_LEN_MAX];
+  if (!viewer_pair_url(url, sizeof url, host, viewer_server_port(server),
+                       token) ||
+      !qrcodegen_encodeText(url, scratch, self->viewer_qr,
+                            qrcodegen_Ecc_MEDIUM, qrcodegen_VERSION_MIN,
+                            qrcodegen_VERSION_MAX, qrcodegen_Mask_AUTO,
+                            true)) {
+    viewer_server_stop(server);
+    show_viewer_error(self, "Could not make the pairing code.");
+    return;
+  }
+  self->viewer = server;
+  editor_set_viewer(self->editor, server);
+  show_viewer_window(self, url);
+}
+
+static void app_viewer_stop(App *self) {
+  ViewerServer *server = self->viewer;
+  if (server == NULL) {
+    return;
+  }
+  /* Clear the borrowed pointers before the server goes away. */
+  self->viewer = NULL;
+  editor_set_viewer(self->editor, NULL);
+  viewer_server_stop(server);
+  if (self->viewer_window != NULL) {
+    gtk_window_destroy(GTK_WINDOW(self->viewer_window));
+  }
+}
+
+static void on_toggle_viewer_action(GSimpleAction *action, GVariant *param,
+                                    gpointer user_data) {
+  (void)action;
+  (void)param;
+  App *self = user_data;
+  if (self->viewer != NULL) {
+    app_viewer_stop(self);
+  } else {
+    app_viewer_start(self);
+  }
+}
+
 static void add_actions(App *self) {
   /* Installed from the one table, so the cheat sheet and the keys agree. */
   for (size_t i = 0; i < G_N_ELEMENTS(SHORTCUTS); i++) {
@@ -1393,6 +1576,7 @@ static void install_window_actions(App *self) {
       {.name = "find-line", .activate = on_find_line_action},
       {.name = "export-lrc", .activate = on_export_lrc_action},
       {.name = "report", .activate = on_report_action},
+      {.name = "toggle-viewer", .activate = on_toggle_viewer_action},
       {.name = "loop-mark", .activate = on_loop_mark_action},
       {.name = "loop-line", .activate = on_loop_line_action},
       {.name = "loop-clear", .activate = on_loop_clear_action},
@@ -1583,6 +1767,7 @@ void app_free(App *self) {
     settings_dialog_free(self->settings_dialog);
     self->settings_dialog = NULL;
   }
+  app_viewer_stop(self);
   editor_free(self->editor);
   song_list_free(self->song_list);
   if (self->audio != NULL) {
