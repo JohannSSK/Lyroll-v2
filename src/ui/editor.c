@@ -6,6 +6,7 @@
 #include "core/coroll.h"
 #include "core/edit_history.h"
 #include "core/lines.h"
+#include "core/loop.h"
 #include "core/lrc.h"
 #include "core/search.h"
 #include "settings/settings.h"
@@ -45,6 +46,9 @@ struct Editor {
   GtkWidget *status_label;
   GtkWidget *time_label;
   GtkWidget *position_scale;
+  /* A slim band above the scrubber showing the practice passage, so a loop is
+   * visible rather than something the user has to remember. */
+  GtkWidget *loop_strip;
   GtkWidget *play_button;
   GtkWidget *rate_label;
   GtkWidget *save_label;
@@ -63,9 +67,11 @@ struct Editor {
   GtkWidget *back_button;
   GtkWidget *forward_button;
 
-  /* Where the practice loop starts and when it wraps, or anchor -1 when off. */
-  LyrollTimeMs loop_anchor_ms;
-  LyrollTimeMs loop_end_ms;
+  /* The practice passage. Set explicitly (A and B) or around the playhead;
+   * it survives pausing and re-setting, unlike the old anchor-on-play loop. */
+  PracticeLoop loop;
+  /* True while the user is choosing B: A is set, and the next press fixes B. */
+  bool loop_picking_b;
 
   /* Behaviour knobs from Settings. */
   LyrollTimeMs seek_step_ms;
@@ -92,12 +98,17 @@ struct Editor {
   bool ticking; /* the audio tick is installed on our behalf */
   unsigned tick_count;
   char last_error[256];
+  /* A transient confirmation ("Nudged letter 12"), shown once about it. */
+  char transient_status[160];
 
   /* CoRoll: the text is fixed by an .lrc and the user performs only the
    * timing. `take` is non-NULL exactly while a take is live. */
   CoRoll *take;
   bool coroll_mode; /* the open song is performed in CoRoll */
   char *lrc_name;   /* file name, for the header */
+  /* Tags from the imported .lrc, so an export writes back the identity the
+   * file came with instead of inventing one. */
+  LrcMeta lrc_meta;
 
   EditorDirtyFn dirty_fn;
   void *dirty_data;
@@ -154,6 +165,7 @@ static void push_render_buffer(Editor *self) {
 /* After any change to the take: redraw, mark unsaved, and offer it for undo.
  * One place, so no mutation site can forget to be undoable. */
 static void after_buffer_change(Editor *self) {
+  self->transient_status[0] = '\0';
   push_render_buffer(self);
   mark_dirty(self);
   editor_sync_status(self);
@@ -162,6 +174,18 @@ static void after_buffer_change(Editor *self) {
 }
 
 /* ---- status ---------------------------------------------------------- */
+
+void editor_report_status(Editor *self, const char *message) {
+  if (self == NULL) {
+    return;
+  }
+  if (message == NULL) {
+    self->transient_status[0] = '\0';
+  } else {
+    g_strlcpy(self->transient_status, message, sizeof self->transient_status);
+  }
+  editor_sync_status(self);
+}
 
 void editor_sync_status(Editor *self) {
   if (self == NULL || !editor_has_song(self)) {
@@ -205,6 +229,8 @@ void editor_sync_status(Editor *self) {
       text = g_strdup_printf("Audio error: %s", err);
     } else if (self->last_error[0] != '\0') {
       text = g_strdup(self->last_error);
+    } else if (self->transient_status[0] != '\0') {
+      text = g_strdup(self->transient_status);
     } else if (self->take != NULL) {
       const size_t typed = self->take->cursor;
       const size_t total = self->take->text.len;
@@ -263,15 +289,13 @@ void editor_toggle_play(Editor *self) {
   bool ok;
   if (audio_is_playing(self->audio)) {
     ok = audio_pause(self->audio);
-    self->loop_anchor_ms = -1;
   } else {
-    if (self->practice_loop) {
-      /* The loop is anchored where Play was pressed. */
+    /* A passage set with A/B is not discarded by pausing: that is the whole
+     * point of setting one. Only a single-key loop around the playhead is
+     * re-anchored, and only when the preference is on. */
+    if (self->practice_loop && !self->loop.active) {
       const LyrollTimeMs at = audio_song_ms(self->audio);
-      self->loop_anchor_ms = at >= 0 ? at : 0;
-      self->loop_end_ms = self->loop_anchor_ms + self->seek_step_ms;
-    } else {
-      self->loop_anchor_ms = -1;
+      self->loop = loop_around(at >= 0 ? at : 0, self->seek_step_ms);
     }
     /* Restart when the song has finished so the user can check it again. */
     if (audio_at_eos(self->audio)) {
@@ -421,7 +445,17 @@ bool editor_export_lrc(Editor *self, const char *path, GError **error) {
     return false;
   }
 
-  char *text = lrc_write(lines, count);
+  /* The header carries the song's identity, so an exported take opened in any
+   * player says whose it is. The .lrc's own tags win when it had them. */
+  LrcMeta meta;
+  memset(&meta, 0, sizeof meta);
+  if (self->lrc_meta.title == NULL) {
+    meta.title = self->song_title;
+  } else {
+    meta = self->lrc_meta;
+  }
+
+  char *text = lrc_write(lines, count, &meta);
   lrc_out_lines_free(lines, count);
   if (text == NULL) {
     g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_NOMEM,
@@ -828,6 +862,16 @@ bool editor_coroll_load(Editor *self, const char *lrc_path) {
     editor_sync_status(self);
     return false;
   }
+  /* Take the .lrc's identity before freeing it: an export should write the
+   * tags the file arrived with, not tags invented at save time. */
+  g_free(self->lrc_meta.title);
+  g_free(self->lrc_meta.artist);
+  g_free(self->lrc_meta.album);
+  g_free(self->lrc_meta.author);
+  self->lrc_meta = (LrcMeta){.title = g_strdup(lrc.meta.title),
+                             .artist = g_strdup(lrc.meta.artist),
+                             .album = g_strdup(lrc.meta.album),
+                             .author = g_strdup(lrc.meta.author)};
   lrc_free(&lrc);
 
   editor_coroll_stop(self);
@@ -1069,6 +1113,234 @@ void editor_coroll_exit(Editor *self) {
   push_render_buffer(self);
   self->last_error[0] = '\0';
   editor_sync_status(self);
+}
+
+/* ---- the practice passage -------------------------------------------- */
+
+/* One place to repaint the band after any change to it. */
+static void refresh_loop_strip(Editor *self) {
+  if (self->loop_strip != NULL) {
+    gtk_widget_queue_draw(self->loop_strip);
+  }
+}
+
+/* The strip is 6 px tall and as wide as the scrubber; it draws the song as a
+ * faint bar and the passage as a solid one. Clicking it seeks, which makes it
+ * a second, coarser scrubber — a useful one, because the whole song is
+ * visible at once. */
+static void on_loop_strip_draw(GtkDrawingArea *area, cairo_t *cr, int width,
+                               int height, gpointer user_data) {
+  (void)area;
+  Editor *self = user_data;
+  if (width <= 0 || height <= 0) {
+    return;
+  }
+
+  GdkRGBA track;
+  gtk_widget_get_color(self->loop_strip, &track);
+  track.alpha = 0.18f;
+  gdk_cairo_set_source_rgba(cr, &track);
+  cairo_rectangle(cr, 0, 0, width, height);
+  cairo_fill(cr);
+
+  if (!self->loop.active || self->duration_ms <= 0) {
+    return;
+  }
+  const double x0 =
+      (double)self->loop.start_ms / (double)self->duration_ms * width;
+  double x1 = (double)self->loop.end_ms / (double)self->duration_ms * width;
+  if (x1 < x0 + 2.0) {
+    x1 = x0 + 2.0; /* a very short passage is still a visible mark */
+  }
+
+  GdkRGBA accent;
+  gtk_widget_get_color(self->loop_strip, &accent);
+  accent.alpha = 0.85f;
+  gdk_cairo_set_source_rgba(cr, &accent);
+  cairo_rectangle(cr, x0, 0, x1 - x0, height);
+  cairo_fill(cr);
+}
+
+static void on_loop_strip_click(GtkGestureClick *gesture, int n_press,
+                                double x, double y, gpointer user_data) {
+  (void)gesture;
+  (void)n_press;
+  (void)y;
+  Editor *self = user_data;
+  if (!editor_has_song(self) || self->duration_ms <= 0) {
+    return;
+  }
+  const int width = gtk_widget_get_width(self->loop_strip);
+  if (width <= 0) {
+    return;
+  }
+  double fraction = x / (double)width;
+  fraction = CLAMP(fraction, 0.0, 1.0);
+  const LyrollTimeMs target = (LyrollTimeMs)(fraction * self->duration_ms);
+  (void)audio_seek_ms(self->audio, target);
+  editor_sync_status(self);
+}
+
+bool editor_loop_mark(Editor *self) {
+  g_return_val_if_fail(self != NULL, false);
+  if (!editor_has_song(self)) {
+    return false;
+  }
+  const LyrollTimeMs at = editor_song_ms(self);
+  if (at < 0) {
+    return false;
+  }
+
+  if (!self->loop_picking_b) {
+    /* First press: A is where we are. B waits for the second press, so the
+     * user can hear the phrase before choosing its end. */
+    self->loop = loop_set(at, at + LOOP_MIN_LENGTH_MS);
+    self->loop_picking_b = true;
+    refresh_loop_strip(self);
+    editor_report_status(self, "Loop start set. Press again to end it.");
+    return false;
+  }
+
+  /* Second press: B. If it landed before A (the user rewound), the earlier
+   * point becomes the start rather than producing an empty passage. */
+  self->loop_picking_b = false;
+  if (at <= self->loop.start_ms) {
+    self->loop = loop_set(at, self->loop.start_ms);
+  } else {
+    self->loop = loop_set(self->loop.start_ms, at);
+  }
+  char *msg = g_strdup_printf("Looping %.1f s",
+                             (double)loop_length(&self->loop) / 1000.0);
+  editor_report_status(self, msg);
+  g_free(msg);
+  return true;
+}
+
+void editor_loop_around_playhead(Editor *self) {
+  if (self == NULL || !editor_has_song(self)) {
+    return;
+  }
+  const LyrollTimeMs at = editor_song_ms(self);
+  self->loop = loop_around(at >= 0 ? at : 0, self->seek_step_ms);
+  self->loop_picking_b = false;
+  refresh_loop_strip(self);
+  char *msg = g_strdup_printf("Looping %.1f s around here",
+                             (double)loop_length(&self->loop) / 1000.0);
+  editor_report_status(self, msg);
+  g_free(msg);
+}
+
+void editor_loop_line(Editor *self, size_t line) {
+  if (self == NULL || !editor_has_song(self)) {
+    return;
+  }
+  const size_t count = lines_count(&self->buffer);
+  if (count == 0) {
+    return;
+  }
+  if (line >= count) {
+    line = count - 1;
+  }
+  const LyrollTimeMs start = lines_start_time(&self->buffer, line);
+  /* Up to the next line's start, or the end of the song for the last one. */
+  LyrollTimeMs end;
+  if (line + 1 < count) {
+    end = lines_start_time(&self->buffer, line + 1);
+  } else {
+    end = self->duration_ms > start ? self->duration_ms
+                                    : start + self->seek_step_ms;
+  }
+  self->loop = loop_set(start, end);
+  self->loop_picking_b = false;
+  refresh_loop_strip(self);
+  char *msg = g_strdup_printf("Looping line %zu", line + 1);
+  editor_report_status(self, msg);
+  g_free(msg);
+}
+
+void editor_loop_clear(Editor *self) {
+  if (self == NULL) {
+    return;
+  }
+  self->loop = loop_none();
+  self->loop_picking_b = false;
+  refresh_loop_strip(self);
+  editor_report_status(self, NULL);
+}
+
+PracticeLoop editor_loop(const Editor *self) {
+  return (self != NULL) ? self->loop : loop_none();
+}
+
+bool editor_loop_picking_b(const Editor *self) {
+  return self != NULL && self->loop_picking_b;
+}
+
+/* ---- correcting a letter --------------------------------------------- */
+
+/* A nudge changes the buffer, so it goes through the same three steps as a
+ * keystroke — redraw, mark unsaved, commit for undo — and is therefore just as
+ * undoable. */
+static void after_timing_change(Editor *self) {
+  self->transient_status[0] = '\0';
+  push_render_buffer(self);
+  mark_dirty(self);
+  editor_sync_status(self);
+  (void)history_commit(&self->history, &self->buffer);
+}
+
+bool editor_nudge_letter(Editor *self, size_t index, LyrollTimeMs delta_ms) {
+  g_return_val_if_fail(self != NULL, false);
+  if (!editor_has_song(self) || self->take != NULL) {
+    /* Inside a live take the letters are the performance; correcting them
+     * mid-take would edit the very thing being measured. Finish first. */
+    return false;
+  }
+  if (!timing_nudge_letter(&self->buffer, index, delta_ms)) {
+    return false;
+  }
+  after_timing_change(self);
+  return true;
+}
+
+size_t editor_nudge_at_playhead(Editor *self, LyrollTimeMs delta_ms) {
+  g_return_val_if_fail(self != NULL, (size_t)-1);
+  if (!editor_has_song(self) || self->take != NULL) {
+    return (size_t)-1;
+  }
+  /* 120 ms is about the width of a sung syllable: near enough to mean "this
+   * one", far enough that a stray key does nothing. */
+  const LyrollTimeMs window = 120;
+  const size_t index = timing_nearest_letter(&self->buffer,
+                                             editor_song_ms(self), window);
+  if (index == (size_t)-1 || !editor_nudge_letter(self, index, delta_ms)) {
+    return (size_t)-1;
+  }
+  return index;
+}
+
+bool editor_shift_timing_from(Editor *self, size_t index,
+                             LyrollTimeMs delta_ms) {
+  g_return_val_if_fail(self != NULL, false);
+  if (!editor_has_song(self) || self->take != NULL) {
+    return false;
+  }
+  if (!timing_shift_from(&self->buffer, index, delta_ms)) {
+    return false;
+  }
+  after_timing_change(self);
+  return true;
+}
+
+bool editor_letter_at(const Editor *self, size_t index, uint32_t *codepoint,
+                      LyrollTimeMs *corrected_ms) {
+  g_return_val_if_fail(codepoint != NULL && corrected_ms != NULL, false);
+  if (self == NULL || index >= self->buffer.len) {
+    return false;
+  }
+  *codepoint = self->buffer.items[index].codepoint;
+  *corrected_ms = self->buffer.items[index].corrected_time_ms;
+  return true;
 }
 
 void editor_clear_letters(Editor *self) {
@@ -1316,10 +1588,9 @@ static void on_tick(LyrollTimeMs song_ms, bool position_valid,
   /* Practice loop: rewind by one step each time the playhead has moved a step
    * past where the loop started, so a phrase can be drilled without touching
    * the transport. Only while playing, so pausing still pauses. */
-  if (self->practice_loop && self->loop_anchor_ms >= 0 && position_valid &&
-      audio_is_playing(self->audio) && song_ms >= self->loop_end_ms) {
-    if (audio_seek_ms(self->audio, self->loop_anchor_ms)) {
-      self->loop_end_ms = self->loop_anchor_ms + self->seek_step_ms;
+  if (position_valid && audio_is_playing(self->audio) &&
+      loop_finished(&self->loop, song_ms)) {
+    if (audio_seek_ms(self->audio, loop_restart_to(&self->loop))) {
       /* A one-step loop near the end of the song can reach the end and stop
        * the clock; restart so the drill keeps going. */
       if (audio_at_eos(self->audio)) {
@@ -1485,7 +1756,21 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
       "Seek through the song. Use Ctrl+Left/Right for 5-second jumps.");
   g_signal_connect(self->position_scale, "value-changed",
                    G_CALLBACK(on_scale_value_changed), self);
+
+  self->loop_strip = gtk_drawing_area_new();
+  gtk_widget_set_size_request(self->loop_strip, -1, 6);
+  gtk_widget_set_hexpand(self->loop_strip, TRUE);
+  gtk_widget_set_tooltip_text(
+      self->loop_strip,
+      "The song at a glance; the marked passage is filled in. Click to seek.");
+  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(self->loop_strip),
+                                 on_loop_strip_draw, self, NULL);
+  GtkGesture *strip_click = gtk_gesture_click_new();
+  g_signal_connect(strip_click, "pressed", G_CALLBACK(on_loop_strip_click),
+                   self);
+  gtk_widget_add_controller(self->loop_strip, GTK_EVENT_CONTROLLER(strip_click));
   gtk_box_append(GTK_BOX(self->scale_box), self->position_scale);
+  gtk_box_append(GTK_BOX(self->root), self->loop_strip);
   gtk_box_append(GTK_BOX(self->root), self->scale_box);
 
   /* The lyric stage, with an empty-state hint from the renderer. */
@@ -1556,6 +1841,10 @@ void editor_free(Editor *self) {
   lb_free(&self->buffer);
   g_free(self->song_id);
   g_free(self->song_title);
+  g_free(self->lrc_meta.title);
+  g_free(self->lrc_meta.artist);
+  g_free(self->lrc_meta.album);
+  g_free(self->lrc_meta.author);
   g_free(self);
 }
 

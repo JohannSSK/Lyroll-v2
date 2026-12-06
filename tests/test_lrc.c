@@ -212,7 +212,7 @@ static void test_write_round_trip(void) {
       {"after a minute", 125990},
   };
   const size_t line_count = sizeof lines / sizeof *lines;
-  char *text = lrc_write(lines, line_count);
+  char *text = lrc_write(lines, line_count, NULL);
   assert(text != NULL);
 
   Lrc back;
@@ -247,7 +247,7 @@ static void test_write_from_buffer(void) {
   assert(strcmp(lines[1].text, "no") == 0);
   assert(lines[1].time_ms == 2000);
 
-  char *text = lrc_write(lines, count);
+  char *text = lrc_write(lines, count, NULL);
   assert(text != NULL);
   assert(strstr(text, "[00:00.50]ok\n") != NULL);
   assert(strstr(text, "[00:02.00]no\n") != NULL);
@@ -275,7 +275,7 @@ static void test_write_last_line_without_enter(void) {
 /* An empty take writes an empty file rather than NULL: saving nothing is a
  * choice, crashing is not. */
 static void test_write_empty(void) {
-  char *text = lrc_write(NULL, 0);
+  char *text = lrc_write(NULL, 0, NULL);
   assert(text != NULL);
   assert(text[0] == '\0');
   free(text);
@@ -304,6 +304,72 @@ static void test_format_time(void) {
   assert(strcmp(out, "[10:00.00]") == 0);
 }
 
+/* Metadata survives a write/parse round trip, and absent tags stay absent
+ * instead of being written as empty brackets. */
+static void test_write_metadata(void) {
+  const LrcOutLine lines[] = {{"a line", 1000}};
+  const LrcMeta meta = {.title = "Song", .artist = "Someone", .album = NULL,
+                        .author = NULL};
+  char *text = lrc_write(lines, 1, &meta);
+  assert(text != NULL);
+  assert(strstr(text, "[ti:Song]") != NULL);
+  assert(strstr(text, "[ar:Someone]") != NULL);
+  /* Absent tags are omitted, not written empty. */
+  assert(strstr(text, "[al:") == NULL);
+  assert(strstr(text, "[by:") == NULL);
+
+  Lrc back;
+  lrc_init(&back);
+  assert(lrc_parse(text, &back));
+  assert(back.meta.title != NULL && strcmp(back.meta.title, "Song") == 0);
+  assert(back.meta.artist != NULL && strcmp(back.meta.artist, "Someone") == 0);
+  assert(back.meta.album == NULL);
+  assert(back.meta.author == NULL);
+  assert(back.len == 1);
+  assert(strcmp(back.lines[0].text, "a line") == 0);
+  lrc_free(&back);
+  free(text);
+
+  /* No meta at all writes no header: existing output is unchanged. */
+  char *plain = lrc_write(lines, 1, NULL);
+  assert(plain != NULL);
+  assert(plain[0] == '[' && strstr(plain, "[ti:") == NULL);
+  free(plain);
+}
+
+/* A newline inside a tag would end the tag and start a lyric line. */
+static void test_write_metadata_newlines(void) {
+  const LrcOutLine lines[] = {{"x", 0}};
+  const LrcMeta meta = {.title = "one\ntwo", .artist = NULL, .album = NULL,
+                        .author = NULL};
+  char *text = lrc_write(lines, 1, &meta);
+  assert(text != NULL);
+  assert(strstr(text, "[ti:onetwo]") != NULL);
+
+  Lrc back;
+  lrc_init(&back);
+  assert(lrc_parse(text, &back));
+  /* The newline did not create a phantom lyric line. */
+  assert(back.len == 1);
+  assert(strcmp(back.lines[0].text, "x") == 0);
+  lrc_free(&back);
+  free(text);
+}
+
+/* Reusing an Lrc means freeing it in between: parse overwrites, it does not
+ * know whether the struct it was handed was ever initialised. */
+static void test_parse_metadata_twice(void) {
+  Lrc lrc;
+  assert(lrc_parse("[ti:A]\n[00:01.00]x\n", &lrc));
+  assert(lrc.meta.title != NULL && strcmp(lrc.meta.title, "A") == 0);
+  lrc_free(&lrc);
+
+  assert(lrc_parse("[ti:B]\n[00:01.00]y\n", &lrc));
+  assert(lrc.meta.title != NULL && strcmp(lrc.meta.title, "B") == 0);
+  assert(lrc.len == 1);
+  lrc_free(&lrc);
+}
+
 int main(void) {
   test_basic();
   test_fractions();
@@ -325,6 +391,9 @@ int main(void) {
   test_write_last_line_without_enter();
   test_write_empty();
   test_format_time();
+  test_write_metadata();
+  test_write_metadata_newlines();
+  test_parse_metadata_twice();
   printf("ok\n");
   return 0;
 }

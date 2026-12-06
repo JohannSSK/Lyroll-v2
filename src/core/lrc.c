@@ -12,6 +12,7 @@ void lrc_init(Lrc *lrc) {
     lrc->lines = NULL;
     lrc->len = 0;
     lrc->cap = 0;
+    memset(&lrc->meta, 0, sizeof lrc->meta);
   }
 }
 
@@ -23,8 +24,18 @@ void lrc_free(Lrc *lrc) {
     free(lrc->lines[i].text);
   }
   free(lrc->lines);
+  free(lrc->meta.title);
+  free(lrc->meta.artist);
+  free(lrc->meta.album);
+  free(lrc->meta.author);
   lrc_init(lrc);
 }
+
+/* Why lrc_parse() cannot free `*out` first: callers may pass a struct they
+ * never initialised (the tests and the editor both do), and freeing garbage
+ * pointers is worse than a small leak in the misuse case. So parse only ever
+ * *overwrites*, and a caller reusing an Lrc is expected to lrc_free() it
+ * between parses — which every caller in this codebase already does. */
 
 /* ---- small helpers --------------------------------------------------- */
 
@@ -127,13 +138,45 @@ static bool parse_stamp(const char *body, size_t len, LyrollTimeMs *out_ms) {
   return true;
 }
 
-/* Recognised metadata tags, which are skipped rather than treated as text. */
-static bool is_meta_tag(const char *body, size_t len) {
-  static const char *const KEYS[] = {"ti", "ar", "al", "by", "re",
-                                     "ve", "length"};
-  for (size_t k = 0; k < sizeof KEYS / sizeof KEYS[0]; k++) {
-    const size_t n = strlen(KEYS[k]);
-    if (len > n && body[n] == ':' && strncmp(body, KEYS[k], n) == 0) {
+/* Replace *slot with a copy of `value`. A repeated tag keeps the last one,
+ * which is what a player would show. */
+static bool set_meta(char **slot, const char *value, size_t len) {
+  char *copy = malloc(len + 1);
+  if (copy == NULL) {
+    return false;
+  }
+  memcpy(copy, value, len);
+  copy[len] = '\0';
+  free(*slot);
+  *slot = copy;
+  return true;
+}
+
+/* Recognised metadata tags. ti/ar/al/by are kept so the file can be written
+ * back with its identity; the rest are recognised so they are not mistaken
+ * for lyrics. Returns false only when it was not a metadata tag at all. */
+static bool take_meta_tag(Lrc *lrc, const char *body, size_t len) {
+  struct {
+    const char *key;
+    char **slot;
+  } const TAGS[] = {{"ti", &lrc->meta.title},
+                    {"ar", &lrc->meta.artist},
+                    {"al", &lrc->meta.album},
+                    {"by", &lrc->meta.author}};
+  const char *const IGNORED[] = {"re", "ve", "length"};
+
+  for (size_t k = 0; k < sizeof TAGS / sizeof TAGS[0]; k++) {
+    const size_t n = strlen(TAGS[k].key);
+    if (len > n && body[n] == ':' && strncmp(body, TAGS[k].key, n) == 0) {
+      /* Failure to store a tag must not fail the parse: the lyrics are the
+       * file, the name of the song is a courtesy. */
+      (void)set_meta(TAGS[k].slot, body + n + 1, len - n - 1);
+      return true;
+    }
+  }
+  for (size_t k = 0; k < sizeof IGNORED / sizeof IGNORED[0]; k++) {
+    const size_t n = strlen(IGNORED[k]);
+    if (len > n && body[n] == ':' && strncmp(body, IGNORED[k], n) == 0) {
       return true;
     }
   }
@@ -271,8 +314,8 @@ bool lrc_parse(const char *text, Lrc *out) {
         saw_stamp = true;
       } else if (parse_offset(body, body_len, &off)) {
         offset_ms = off;
-      } else if (is_meta_tag(body, body_len)) {
-        /* ignored */
+      } else if (take_meta_tag(out, body, body_len)) {
+        /* kept in out->meta, or deliberately ignored */
       } else {
         /* Not a tag we know, so it is part of the text. */
         break;
@@ -592,7 +635,34 @@ static bool out_append(OutBuf *out, const char *bytes, size_t count) {
   return true;
 }
 
-char *lrc_write(const LrcOutLine *lines, size_t count) {
+/* Append one header tag, when it has a value. */
+static bool write_meta_line(OutBuf *out, const char *key, const char *value) {
+  if (value == NULL || value[0] == '\0') {
+    return true;
+  }
+  const size_t key_len = strlen(key);
+  const size_t value_len = strlen(value);
+  /* A newline in a tag would end the tag and start a lyric line. */
+  char *clean = malloc(value_len + 1);
+  if (clean == NULL) {
+    return false;
+  }
+  size_t n = 0;
+  for (size_t i = 0; i < value_len; i++) {
+    if (value[i] != '\n' && value[i] != '\r') {
+      clean[n++] = value[i];
+    }
+  }
+  clean[n] = '\0';
+
+  bool ok = out_append(out, "[", 1) && out_append(out, key, key_len) &&
+            out_append(out, ":", 1) && out_append(out, clean, n) &&
+            out_append(out, "]\n", 2);
+  free(clean);
+  return ok;
+}
+
+char *lrc_write(const LrcOutLine *lines, size_t count, const LrcMeta *meta) {
   if (lines == NULL && count != 0) {
     return NULL;
   }
@@ -600,6 +670,16 @@ char *lrc_write(const LrcOutLine *lines, size_t count) {
   OutBuf out = {0};
   if (!out_append(&out, "", 0)) { /* allocate even for an empty file */
     return NULL;
+  }
+
+  if (meta != NULL) {
+    if (!write_meta_line(&out, "ti", meta->title) ||
+        !write_meta_line(&out, "ar", meta->artist) ||
+        !write_meta_line(&out, "al", meta->album) ||
+        !write_meta_line(&out, "by", meta->author)) {
+      free(out.data);
+      return NULL;
+    }
   }
 
   for (size_t i = 0; i < count; i++) {

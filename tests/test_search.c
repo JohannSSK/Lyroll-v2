@@ -47,12 +47,42 @@ static void test_count(void) {
   assert(search_count_matches(NULL, 3, "dark") == 0);
 }
 
+/* One rule for titles and lyric lines: accents are optional when typing. */
+static void test_accents_fold(void) {
+  assert(search_matches("Caf\xc3\xa9", "cafe"));
+  assert(search_matches("Cafe", "caf\xc3\xa9"));
+  assert(search_matches("Mot\xc3\xb6rhead", "motorhead"));
+  assert(search_matches("Sigur R\xc3\xb3s", "sigur ros"));
+  assert(search_matches("\xc3\x86on Flux", "aeon"));
+  /* Decomposed (e + combining acute) folds the same as precomposed. */
+  assert(search_matches("Cafe\xcc\x81", "caf\xc3\xa9"));
+  assert(search_matches("Caf\xc3\xa9", "cafe\xcc\x81"));
+}
+
+/* Text outside the folded ranges still compares, just case-sensitively: no
+ * locale tables, no surprises. */
+static void test_other_scripts_pass_through(void) {
+  assert(search_matches("\xd0\x9c\xd0\xbe\xd1\x81\xd0\xba\xd0\xb2\xd0\xb0",
+                        "\xd0\x9c\xd0\xbe\xd1\x81\xd0\xba\xd0\xb2\xd0\xb0"));
+  assert(!search_matches("\xd0\x9c\xd0\xbe\xd1\x81\xd0\xba\xd0\xb2\xd0\xb0", "zzz"));
+}
+
+/* Malformed UTF-8 must not walk backwards or read past the end. */
+static void test_malformed_utf8(void) {
+  assert(search_matches("bad \xff\xfe text", "bad"));
+  assert(search_matches("bad \xff\xfe text", "text"));
+  assert(!search_matches("\xc3", "abc"));
+}
+
 int main(void) {
   test_empty_query_matches_all();
   test_substring();
   test_letters_must_be_contiguous();
   test_spaces();
   test_count();
+  test_accents_fold();
+  test_other_scripts_pass_through();
+  test_malformed_utf8();
   printf("ok\n");
   return 0;
 }
