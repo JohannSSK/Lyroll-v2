@@ -196,6 +196,8 @@ void editor_sync_status(Editor *self) {
   const double rate = audio_get_rate(self->audio);
 
   lyric_render_set_song_time(self->render, pos);
+  lyric_render_set_track_info(self->render, self->song_title,
+                              self->duration_ms, playing);
 
   gtk_widget_set_sensitive(self->position_scale, self->duration_ms > 0);
   if (!self->seeking && self->duration_ms > 0) {
@@ -663,6 +665,7 @@ void editor_set_view_mode(Editor *self, bool view_mode) {
     return;
   }
   self->view_mode = view_mode;
+  lyric_render_set_fullscreen(self->render, view_mode);
   gtk_widget_set_visible(self->header, !view_mode);
   gtk_widget_set_visible(self->transport, !view_mode);
   gtk_widget_set_visible(self->scale_box, !view_mode);
@@ -1997,6 +2000,7 @@ void editor_close_song(Editor *self) {
   self->song_title = NULL;
   self->duration_ms = 0;
   self->dirty = false;
+  lyric_render_set_track_info(self->render, NULL, 0, false);
   lb_clear(&self->buffer);
   push_render_buffer(self);
   (void)history_reset(&self->history, &self->buffer);

@@ -9,9 +9,9 @@
  * current letter/word highlighted, unrevealed letters dimmed in the editor and
  * hidden in progressive view mode.
  *
- * The renderer owns a copy of lyric data. The Editor supplies that snapshot
- * and the current song time; the renderer rebuilds the LyricView itself so
- * memory management stays in one place. */
+ * The renderer owns a copy of lyric data. The Editor supplies that snapshot,
+ * current time and track state; fullscreen adds a restrained progress HUD and
+ * fits the lyric type to the available canvas. */
 
 typedef struct LyricRender LyricRender;
 
@@ -27,6 +27,11 @@ void lyric_render_set_empty_text(LyricRender *render, const char *text);
 /* Current song time drives how much text is visible. */
 void lyric_render_set_song_time(LyricRender *render, LyrollTimeMs t_ms);
 LyrollTimeMs lyric_render_song_time(const LyricRender *render);
+
+/* Fullscreen context for the immersive stage. `title` is copied. */
+void lyric_render_set_fullscreen(LyricRender *render, bool fullscreen);
+void lyric_render_set_track_info(LyricRender *render, const char *title,
+                                 LyrollTimeMs duration_ms, bool playing);
 
 void lyric_render_set_params(LyricRender *render, const LyricViewParams *p);
 

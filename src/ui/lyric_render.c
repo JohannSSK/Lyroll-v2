@@ -4,6 +4,9 @@
 #include <string.h>
 
 #define HIGHLIGHT_PAD_PX 3.0
+#define FULLSCREEN_TOP_GUTTER 88.0
+#define FULLSCREEN_BOTTOM_GUTTER 92.0
+#define FULLSCREEN_MIN_FONT_PT 8.0
 
 /* Colours (sRGB, 0..1). Kept in one place for consistent lyric rendering. */
 typedef struct {
@@ -36,11 +39,17 @@ struct LyricRender {
   LyricView view;
   LyricViewParams params;
   LyrollTimeMs t_ms;
+  LyrollTimeMs duration_ms;
   double font_size; /* points; <= 0 keeps the default */
+  bool fullscreen;
+  bool playing;
+  char *track_title;
   /* Writing view: only the typed text is drawn, as if it were being written.
    * No ghost text, no caret, no highlight. */
   bool writing;
   PangoFontDescription *font;
+  PangoFontDescription *hud_font;
+  PangoFontDescription *hud_title_font;
   PangoLayout *layout; /* owned; reused between draws */
 };
 
@@ -69,6 +78,243 @@ static PangoFontDescription *make_font(double points) {
   return f;
 }
 
+static double fullscreen_margin(int width) {
+  double margin = (double)width * 0.055;
+  if (margin < 24.0) {
+    margin = 24.0;
+  }
+  if (margin > 96.0) {
+    margin = 96.0;
+  }
+  return margin;
+}
+
+/* Keep lyric space proportional on compact displays instead of reserving the
+ * full desktop HUD gutters when the fullscreen canvas is short. */
+static double fullscreen_top_gutter(int height) {
+  double gutter = (double)height * 0.22;
+  if (gutter < 28.0) {
+    gutter = 28.0;
+  } else if (gutter > FULLSCREEN_TOP_GUTTER) {
+    gutter = FULLSCREEN_TOP_GUTTER;
+  }
+  return gutter;
+}
+
+static double fullscreen_bottom_gutter(int height) {
+  const bool compact_hud = height >= 150;
+  const double minimum = compact_hud ? 40.0 : 16.0;
+  const double maximum = compact_hud ? FULLSCREEN_BOTTOM_GUTTER : 40.0;
+  double gutter = (double)height * 0.23;
+  if (gutter < minimum) {
+    gutter = minimum;
+  } else if (gutter > maximum) {
+    gutter = maximum;
+  }
+  return gutter;
+}
+
+static size_t fullscreen_active_line(const LyricRender *self) {
+  if (self->view.line_count == 0) {
+    return 0;
+  }
+  const size_t absolute_line =
+      lyric_view_line_of_char(&self->buffer, self->view.revealed_chars);
+  size_t local_line = absolute_line > self->view.first_line
+                          ? absolute_line - self->view.first_line
+                          : 0;
+  if (local_line >= self->view.line_count) {
+    local_line = self->view.line_count - 1;
+  }
+  return local_line;
+}
+
+static size_t fullscreen_line_capacity(PangoLayout *layout,
+                                      PangoFontDescription *font,
+                                      double content_height) {
+  PangoFontDescription *minimum = pango_font_description_copy(font);
+  pango_font_description_set_absolute_size(
+      minimum, FULLSCREEN_MIN_FONT_PT * PANGO_SCALE);
+  pango_layout_set_font_description(layout, minimum);
+  pango_layout_set_text(layout, "Ag", -1);
+  PangoRectangle probe;
+  pango_layout_get_pixel_extents(layout, NULL, &probe);
+  pango_font_description_free(minimum);
+
+  const double line_height = (double)probe.height * 1.55;
+  pango_layout_set_font_description(layout, font);
+  if (line_height < 1.0) {
+    return 1;
+  }
+  const size_t capacity = (size_t)(content_height / line_height);
+  return capacity > 0 ? capacity : 1;
+}
+
+static void draw_background(cairo_t *cr, int width, int height,
+                            bool fullscreen) {
+  if (!fullscreen) {
+    cairo_set_source_rgb(cr, PALETTE.background[0], PALETTE.background[1],
+                         PALETTE.background[2]);
+    cairo_paint(cr);
+    return;
+  }
+
+  cairo_pattern_t *base = cairo_pattern_create_linear(0.0, 0.0, 0.0,
+                                                       (double)height);
+  cairo_pattern_add_color_stop_rgb(base, 0.0, 0.025, 0.032, 0.055);
+  cairo_pattern_add_color_stop_rgb(base, 0.52, 0.055, 0.067, 0.108);
+  cairo_pattern_add_color_stop_rgb(base, 1.0, 0.018, 0.025, 0.045);
+  cairo_set_source(cr, base);
+  cairo_paint(cr);
+  cairo_pattern_destroy(base);
+
+  const double cx = (double)width * 0.5;
+  const double cy = (double)height * 0.43;
+  double radius = (double)width;
+  if ((double)height > radius) {
+    radius = (double)height;
+  }
+  cairo_pattern_t *glow =
+      cairo_pattern_create_radial(cx, cy, 0.0, cx, cy, radius * 0.72);
+  cairo_pattern_add_color_stop_rgba(glow, 0.0, 0.78, 0.48, 0.22, 0.11);
+  cairo_pattern_add_color_stop_rgba(glow, 1.0, 0.78, 0.48, 0.22, 0.0);
+  cairo_set_source(cr, glow);
+  cairo_paint(cr);
+  cairo_pattern_destroy(glow);
+}
+
+static void draw_hud_text(cairo_t *cr, PangoLayout *layout,
+                          PangoFontDescription *font, const char *text,
+                          double x, double y, double width,
+                          PangoAlignment alignment, const double color[3],
+                          double alpha) {
+  pango_layout_set_font_description(layout, font);
+  pango_layout_set_width(layout, (int)(width * PANGO_SCALE));
+  pango_layout_set_height(layout, -1);
+  pango_layout_set_single_paragraph_mode(layout, TRUE);
+  pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+  pango_layout_set_alignment(layout, alignment);
+  pango_layout_set_text(layout, text != NULL ? text : "", -1);
+  cairo_set_source_rgba(cr, color[0], color[1], color[2], alpha);
+  cairo_move_to(cr, x, y);
+  pango_cairo_show_layout(cr, layout);
+}
+
+static char *format_time(LyrollTimeMs time_ms) {
+  if (time_ms < 0) {
+    return g_strdup("--:--");
+  }
+  const long long total_seconds = (long long)(time_ms / 1000);
+  return g_strdup_printf("%lld:%02lld", total_seconds / 60,
+                         total_seconds % 60);
+}
+
+static void draw_fullscreen_hud(LyricRender *self, cairo_t *cr,
+                                PangoLayout *layout, int width, int height,
+                                double margin) {
+  static const double WHITE[3] = {0.93, 0.94, 0.97};
+  static const double SOFT[3] = {0.66, 0.70, 0.78};
+  static const double ACCENT[3] = {0.98, 0.74, 0.30};
+
+  const bool full_hud = height > 300;
+  const bool show_footer = height >= 150;
+  const double top_y = full_hud ? 28.0 : (height >= 100 ? 8.0 : 3.0);
+  const double footer_y = full_hud ? (double)height - 39.0
+                                   : (double)height - 34.0;
+  const double right_slot = width >= 560 ? 112.0 : 100.0;
+  const double title_x = margin + 92.0;
+  double title_width = (double)width - title_x - margin - right_slot;
+  if (title_width < 0.0) {
+    title_width = 0.0;
+  }
+
+  draw_hud_text(cr, layout, self->hud_title_font, "LYROLL", margin, top_y,
+                76.0, PANGO_ALIGN_LEFT, ACCENT, 0.95);
+  draw_hud_text(cr, layout, self->hud_title_font,
+                self->track_title != NULL ? self->track_title : "",
+                title_x, top_y, title_width, PANGO_ALIGN_CENTER, WHITE, 0.88);
+
+  const char *transport = self->playing ? "PLAYING" : "PAUSED";
+  const double status_x = (double)width - margin - 78.0;
+  cairo_set_source_rgba(cr, ACCENT[0], ACCENT[1], ACCENT[2],
+                        self->playing ? 0.95 : 0.42);
+  cairo_arc(cr, status_x - 11.0, top_y + 7.0, 3.0, 0.0, 6.283185307179586);
+  cairo_fill(cr);
+  draw_hud_text(cr, layout, self->hud_font, transport, status_x, top_y,
+                78.0, PANGO_ALIGN_RIGHT, SOFT, 0.9);
+
+  const double bar_x = margin;
+  const double bar_width = (double)width - margin * 2.0;
+  const double bar_y = full_hud ? (double)height - 62.0
+                                : (double)height - (show_footer ? 9.0 : 6.0);
+  double progress = 0.0;
+  if (self->duration_ms > 0) {
+    progress = (double)self->t_ms / (double)self->duration_ms;
+    if (progress < 0.0) {
+      progress = 0.0;
+    } else if (progress > 1.0) {
+      progress = 1.0;
+    }
+  }
+  cairo_set_line_width(cr, 2.0);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairo_set_source_rgba(cr, WHITE[0], WHITE[1], WHITE[2], 0.13);
+  cairo_move_to(cr, bar_x, bar_y);
+  cairo_line_to(cr, bar_x + bar_width, bar_y);
+  cairo_stroke(cr);
+  if (self->duration_ms > 0) {
+    cairo_set_source_rgba(cr, ACCENT[0], ACCENT[1], ACCENT[2], 0.92);
+    cairo_move_to(cr, bar_x, bar_y);
+    cairo_line_to(cr, bar_x + bar_width * progress, bar_y);
+    cairo_stroke(cr);
+    cairo_arc(cr, bar_x + bar_width * progress, bar_y, 3.2, 0.0,
+              6.283185307179586);
+    cairo_fill(cr);
+  }
+
+  if (show_footer) {
+    char *current = format_time(self->t_ms);
+    char *total = self->duration_ms > 0 ? format_time(self->duration_ms)
+                                        : g_strdup("--:--");
+    char *clock = g_strdup_printf("%s  /  %s", current, total);
+    draw_hud_text(cr, layout, self->hud_font, clock, margin, footer_y, 125.0,
+                  PANGO_ALIGN_LEFT, SOFT, 0.86);
+    g_free(clock);
+    g_free(total);
+    g_free(current);
+
+    if (full_hud && width >= 700 && self->view.total_lines > 0) {
+      size_t current_line =
+          lyric_view_line_of_char(&self->buffer, self->view.revealed_chars);
+      if (current_line >= self->view.total_lines) {
+        current_line = self->view.total_lines - 1;
+      }
+      char *line = g_strdup_printf("LINE %02zu / %02zu", current_line + 1,
+                                   self->view.total_lines);
+      draw_hud_text(cr, layout, self->hud_font, line,
+                    ((double)width - 120.0) * 0.5, footer_y, 120.0,
+                    PANGO_ALIGN_CENTER, SOFT, 0.68);
+      g_free(line);
+    }
+
+    const char *hint = width >= 700
+                           ? "ESC  EXIT  ·  CTRL+SPACE  PLAY / PAUSE"
+                           : "ESC  EXIT";
+    const double hint_width = width >= 700 ? 230.0 : 80.0;
+    draw_hud_text(cr, layout, self->hud_font, hint,
+                  (double)width - margin - hint_width, footer_y, hint_width,
+                  PANGO_ALIGN_RIGHT, SOFT, 0.72);
+  }
+
+  pango_layout_set_font_description(layout, self->font);
+  pango_layout_set_width(layout, -1);
+  pango_layout_set_height(layout, 0);
+  pango_layout_set_single_paragraph_mode(layout, FALSE);
+  pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
+  pango_layout_set_alignment(layout, PANGO_ALIGN_LEFT);
+  pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+}
+
 /* Point the shared layout at `bytes` and return its pixel width.
  * An empty or inverted range measures as zero: a line that is entirely in the
  * not-yet-revealed part of the song calls this with start > end. */
@@ -84,6 +330,84 @@ static double layout_text(PangoLayout *layout, const char *text, size_t start,
   PangoRectangle ext;
   pango_layout_get_pixel_extents(layout, NULL, &ext);
   return (double)ext.width;
+}
+
+static PangoFontDescription *fullscreen_fit_font(
+    LyricRender *self, PangoLayout *layout, int width, double margin,
+    double content_height, size_t first_line, size_t line_count) {
+  PangoFontDescription *fit = pango_font_description_copy(self->font);
+  pango_layout_set_font_description(layout, fit);
+  pango_layout_set_width(layout, -1);
+
+  double widest = 0.0;
+  for (size_t i = first_line; i < first_line + line_count; i++) {
+    const LyricSpan line = self->view.lines[i];
+    const double line_width =
+        layout_text(layout, self->utf8, line.start_byte, line.end_byte);
+    if (line_width > widest) {
+      widest = line_width;
+    }
+  }
+
+  pango_layout_set_text(layout, "Ag", -1);
+  PangoRectangle probe;
+  pango_layout_get_pixel_extents(layout, NULL, &probe);
+  const double line_height = (double)probe.height * 1.55;
+  const double available_width = (double)width - margin * 2.0;
+  double scale = 1.0;
+  if (widest > available_width && widest > 0.0) {
+    scale = available_width / widest;
+  }
+  const double block_height = line_height * (double)line_count;
+  if (block_height > content_height && block_height > 0.0) {
+    const double vertical_scale = content_height / block_height;
+    if (vertical_scale < scale) {
+      scale = vertical_scale;
+    }
+  }
+  if (scale < 0.0) {
+    scale = 0.0;
+  } else if (scale > 1.0) {
+    scale = 1.0;
+  }
+
+  double points = (double)pango_font_description_get_size(self->font) /
+                  (double)PANGO_SCALE * scale;
+  if (points < FULLSCREEN_MIN_FONT_PT) {
+    points = FULLSCREEN_MIN_FONT_PT;
+  }
+  pango_font_description_set_absolute_size(fit, points * PANGO_SCALE);
+  return fit;
+}
+
+static void draw_fullscreen_empty(LyricRender *self, cairo_t *cr,
+                                  PangoLayout *layout, int width, int height,
+                                  double margin) {
+  PangoFontDescription *empty_font =
+      pango_font_description_copy(self->hud_title_font);
+  pango_font_description_set_absolute_size(empty_font, 22.0 * PANGO_SCALE);
+  pango_font_description_set_weight(empty_font, PANGO_WEIGHT_MEDIUM);
+
+  const double center_y = (double)height * 0.48;
+  static const double WHITE[3] = {0.93, 0.94, 0.97};
+  static const double SOFT[3] = {0.66, 0.70, 0.78};
+  draw_hud_text(cr, layout, empty_font,
+                self->empty_text != NULL ? self->empty_text
+                                         : "No lyrics yet.",
+                margin, center_y - 24.0, (double)width - margin * 2.0,
+                PANGO_ALIGN_CENTER, WHITE, 0.92);
+  draw_hud_text(cr, layout, self->hud_font, "ESC  RETURN TO EDITOR",
+                margin, center_y + 18.0, (double)width - margin * 2.0,
+                PANGO_ALIGN_CENTER, SOFT, 0.74);
+  pango_font_description_free(empty_font);
+
+  pango_layout_set_font_description(layout, self->font);
+  pango_layout_set_width(layout, -1);
+  pango_layout_set_height(layout, 0);
+  pango_layout_set_single_paragraph_mode(layout, FALSE);
+  pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
+  pango_layout_set_alignment(layout, PANGO_ALIGN_LEFT);
+  pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
 }
 
 static void show_text(cairo_t *cr, PangoLayout *layout, const char *text,
@@ -225,7 +549,7 @@ static void draw_line(cairo_t *cr, PangoLayout *layout, const char *text,
  * stopped. An empty line (just after Enter) draws nothing. */
 static void draw_writing(cairo_t *cr, PangoLayout *layout,
                          const LyricBuffer *lb, const char *utf8, size_t typed,
-                         double line_h, int width, int height) {
+                         double line_h, int width, double center_y) {
   if (typed == 0) {
     return;
   }
@@ -248,7 +572,7 @@ static void draw_writing(cairo_t *cr, PangoLayout *layout,
   if (line_w < (double)width) {
     x = ((double)width - line_w) * 0.5;
   }
-  const double y = ((double)height - line_h) * 0.5;
+  const double y = center_y - line_h * 0.5;
   show_text(cr, layout, utf8, line_start, line_end, PALETTE.revealed, x, y);
 }
 
@@ -257,11 +581,8 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
   (void)area;
   LyricRender *self = user_data;
 
-  cairo_set_source_rgb(cr, PALETTE.background[0], PALETTE.background[1],
-                       PALETTE.background[2]);
-  cairo_paint(cr);
-
-  const double margin = 24.0;
+  draw_background(cr, width, height, self->fullscreen);
+  const double margin = self->fullscreen ? fullscreen_margin(width) : 24.0;
   if (self->layout == NULL) {
     self->layout = gtk_widget_create_pango_layout(self->area, NULL);
   }
@@ -269,45 +590,95 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
   pango_layout_set_width(layout, -1);
   pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
 
+  if (self->buffer.len > 0) {
+    refresh_view(self);
+  }
+  if (self->fullscreen) {
+    draw_fullscreen_hud(self, cr, layout, width, height, margin);
+  }
+
   if (self->buffer.len == 0) {
-    PangoFontDescription *italic =
-        pango_font_description_from_string("Sans Italic");
-    pango_font_description_set_absolute_size(italic, 12.0 * PANGO_SCALE);
-    pango_layout_set_font_description(layout, italic);
-    pango_layout_set_text(
-        layout, self->empty_text != NULL ? self->empty_text : "", -1);
-    cairo_set_source_rgb(cr, PALETTE.pending[0], PALETTE.pending[1],
-                         PALETTE.pending[2]);
-    cairo_move_to(cr, margin, margin);
-    pango_cairo_show_layout(cr, layout);
-    pango_font_description_free(italic);
-    if (self->font != NULL) {
+    if (self->fullscreen) {
+      draw_fullscreen_empty(self, cr, layout, width, height, margin);
+    } else {
+      PangoFontDescription *italic =
+          pango_font_description_from_string("Sans Italic");
+      pango_font_description_set_absolute_size(italic, 12.0 * PANGO_SCALE);
+      pango_layout_set_font_description(layout, italic);
+      pango_layout_set_text(
+          layout, self->empty_text != NULL ? self->empty_text : "", -1);
+      cairo_set_source_rgb(cr, PALETTE.pending[0], PALETTE.pending[1],
+                           PALETTE.pending[2]);
+      cairo_move_to(cr, margin, margin);
+      pango_cairo_show_layout(cr, layout);
+      pango_font_description_free(italic);
       pango_layout_set_font_description(layout, self->font);
     }
     return;
   }
 
-  refresh_view(self);
   if (self->view.lines == NULL || self->view.line_count == 0) {
     return;
   }
 
-  pango_layout_set_font_description(layout, self->font);
+  double content_top =
+      self->fullscreen ? fullscreen_top_gutter(height) : margin;
+  double content_bottom =
+      self->fullscreen
+          ? (double)height - fullscreen_bottom_gutter(height)
+          : (double)height - margin;
+  if (content_bottom <= content_top) {
+    content_top = (double)height * 0.15;
+    content_bottom = (double)height * 0.85;
+  }
+  double content_height = content_bottom - content_top;
+  if (content_height < 1.0) {
+    content_height = 1.0;
+  }
+
+  size_t first_visible_line = 0;
+  size_t visible_line_count = self->view.line_count;
+  if (self->fullscreen) {
+    const size_t active_line = fullscreen_active_line(self);
+    if (self->buffer.coroll && self->writing) {
+      first_visible_line = active_line;
+      visible_line_count = 1;
+    } else {
+      /* On a cramped canvas, keep the active line visible while trimming the
+       * requested line window to what fits at the minimum font size. */
+      const size_t capacity =
+          fullscreen_line_capacity(layout, self->font, content_height);
+      if (visible_line_count > capacity) {
+        visible_line_count = capacity;
+        first_visible_line = active_line + 1 > visible_line_count
+                                 ? active_line + 1 - visible_line_count
+                                 : 0;
+        if (first_visible_line + visible_line_count > self->view.line_count) {
+          first_visible_line = self->view.line_count - visible_line_count;
+        }
+      }
+    }
+  }
+
+  PangoFontDescription *render_font = NULL;
+  if (self->fullscreen) {
+    render_font = fullscreen_fit_font(
+        self, layout, width, margin, content_height, first_visible_line,
+        visible_line_count);
+    pango_layout_set_font_description(layout, render_font);
+  } else {
+    pango_layout_set_font_description(layout, self->font);
+  }
   pango_layout_set_text(layout, "Ag", -1);
   PangoRectangle probe;
   pango_layout_get_pixel_extents(layout, NULL, &probe);
   const double line_h = (double)probe.height * 1.55;
-  const double block_h = line_h * (double)self->view.line_count;
-  /* Centre the block vertically, but never let it drift past the bottom: the
-   * newest line stays in view when the song has more lines than fit. Bottom
-   * alignment matters because that is where the highlight is. */
-  double y = ((double)height - block_h) * 0.5;
-  if (y + block_h > (double)height - margin) {
-    y = (double)height - margin - block_h;
+  const double block_h = line_h * (double)visible_line_count;
+  double y = content_top + (content_height - block_h) * 0.5;
+  if (y < content_top) {
+    y = content_top;
   }
-  if (y < margin) {
-    y = margin;
-  }
+  const double center_y = content_top + content_height * 0.5;
 
   /* A CoRoll buffer is a typing test: the .lrc text is always on screen as
    * ghost text, and the typed characters are painted over it. Everything is
@@ -317,10 +688,14 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
     const size_t typed = self->view.revealed_chars;
     if (self->writing) {
       draw_writing(cr, layout, &self->buffer, self->utf8, typed, line_h,
-                   width, height);
+                   width, center_y);
+      if (render_font != NULL) {
+        pango_font_description_free(render_font);
+      }
       return;
     }
-    for (size_t i = 0; i < self->view.line_count; i++) {
+    for (size_t i = first_visible_line;
+         i < first_visible_line + visible_line_count; i++) {
       const LyricSpan line = self->view.lines[i];
       const double line_w =
           layout_text(layout, self->utf8, line.start_byte, line.end_byte);
@@ -354,10 +729,14 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
       }
       y += line_h;
     }
+    if (render_font != NULL) {
+      pango_font_description_free(render_font);
+    }
     return;
   }
 
-  for (size_t i = 0; i < self->view.line_count; i++) {
+  for (size_t i = first_visible_line;
+       i < first_visible_line + visible_line_count; i++) {
     /* Centre using the full line width plus the highlight pill's padding, so
      * text does not jump sideways as letters appear. */
     const LyricSpan line = self->view.lines[i];
@@ -377,6 +756,9 @@ static void on_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height,
     draw_line(cr, layout, self->utf8, parts, line_x, y);
     y += line_h;
   }
+  if (render_font != NULL) {
+    pango_font_description_free(render_font);
+  }
 }
 
 /* ---- public API ------------------------------------------------------ */
@@ -387,6 +769,10 @@ LyricRender *lyric_render_new(void) {
   self->params = lyric_view_default_params();
   self->empty_text = g_strdup("No letters yet. Press Play, then type.");
   self->font = make_font(0.0);
+  self->hud_font = make_font(9.5);
+  self->hud_title_font = make_font(10.5);
+  pango_font_description_set_weight(self->hud_title_font,
+                                    PANGO_WEIGHT_SEMIBOLD);
 
   self->area = gtk_drawing_area_new();
   gtk_widget_set_hexpand(self->area, TRUE);
@@ -405,9 +791,16 @@ void lyric_render_free(LyricRender *self) {
   lb_free(&self->buffer);
   g_free(self->utf8);
   g_free(self->empty_text);
+  g_free(self->track_title);
   g_clear_object(&self->layout);
   if (self->font != NULL) {
     pango_font_description_free(self->font);
+  }
+  if (self->hud_font != NULL) {
+    pango_font_description_free(self->hud_font);
+  }
+  if (self->hud_title_font != NULL) {
+    pango_font_description_free(self->hud_title_font);
   }
   g_free(self);
 }
@@ -458,6 +851,34 @@ void lyric_render_set_song_time(LyricRender *self, LyrollTimeMs t_ms) {
 LyrollTimeMs lyric_render_song_time(const LyricRender *self) {
   g_return_val_if_fail(self != NULL, 0);
   return self->t_ms;
+}
+
+void lyric_render_set_fullscreen(LyricRender *self, bool fullscreen) {
+  g_return_if_fail(self != NULL);
+  if (self->fullscreen == fullscreen) {
+    return;
+  }
+  self->fullscreen = fullscreen;
+  gtk_widget_queue_draw(self->area);
+}
+
+void lyric_render_set_track_info(LyricRender *self, const char *title,
+                                 LyrollTimeMs duration_ms, bool playing) {
+  g_return_if_fail(self != NULL);
+  bool changed = false;
+  if (g_strcmp0(self->track_title, title) != 0) {
+    g_free(self->track_title);
+    self->track_title = g_strdup(title);
+    changed = true;
+  }
+  if (self->duration_ms != duration_ms || self->playing != playing) {
+    self->duration_ms = duration_ms;
+    self->playing = playing;
+    changed = true;
+  }
+  if (changed) {
+    gtk_widget_queue_draw(self->area);
+  }
 }
 
 void lyric_render_set_params(LyricRender *self, const LyricViewParams *p) {
