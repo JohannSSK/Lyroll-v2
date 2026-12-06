@@ -81,7 +81,7 @@ library_lib = static_library(
 # Audio: GStreamer, no GStreamer types in the header.
 audio_lib = static_library(
   'lyroll_audio',
-  'src/audio/audio.c',
+  ['src/audio/audio.c', 'src/audio/stretch.c'],
   include_directories: inc,
   dependencies: [glib, gst],
 )
@@ -196,6 +196,14 @@ if get_option('tests')
     link_with: [core, timing],
   )
   test('correction', test_correction)
+
+  # Pure C table: built from source, no GStreamer needed.
+  test_stretch = executable(
+    'test_stretch',
+    ['tests/test_stretch.c', 'src/audio/stretch.c'],
+    include_directories: inc,
+  )
+  test('stretch', test_stretch)
 
   test_db = executable(
     'test_db',

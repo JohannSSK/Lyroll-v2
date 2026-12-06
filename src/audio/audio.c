@@ -3,6 +3,13 @@
 #include <gst/gst.h>
 #include <glib.h>
 
+#include "audio/stretch.h"
+
+/* Rate changes ramp the output down and back up around the flushing seek, so
+ * the cut does not click. Total time is RAMP_MS, in RAMP_STEPS steps. */
+#define RAMP_MS 40
+#define RAMP_STEPS 8
+
 struct Audio {
   GstElement *pipeline;
   GstElement *src;
@@ -10,6 +17,8 @@ struct Audio {
   GstElement *conv_in;
   GstElement *stretch;
   GstElement *conv_out;
+  GstElement *resample;
+  GstElement *volume;
   GstElement *sink;
   double rate;
   LyrollTimeMs last_ms; /* last valid song time, or the last seek target */
@@ -31,6 +40,28 @@ static GstElement *make_element(GstElement *pipeline, const char *factory) {
   }
   gst_bin_add(GST_BIN(pipeline), e);
   return e;
+}
+
+/* Apply the scaletempo settings for a rate. Set before the seek, so the seek's
+ * flush is handled with the new settings. */
+static void apply_stretch(Audio *a, double rate) {
+  const StretchParams p = stretch_params_for_rate(rate);
+  g_object_set(a->stretch, "stride", p.stride_ms, "overlap", p.overlap,
+               "search", p.search_ms, NULL);
+}
+
+static void set_volume(Audio *a, double level) {
+  g_object_set(a->volume, "volume", level, NULL);
+}
+
+/* Blocking ramp of the output level. Runs on the main thread, so a rate change
+ * costs RAMP_MS of UI time; it is called only while playing. */
+static void ramp_volume(Audio *a, double from, double to) {
+  for (unsigned i = 1; i <= RAMP_STEPS; i++) {
+    const double t = (double)i / (double)RAMP_STEPS;
+    set_volume(a, from + (to - from) * t);
+    g_usleep((gulong)(RAMP_MS * 1000 / RAMP_STEPS));
+  }
 }
 
 /* decodebin creates its source pad only once it knows the stream type, so
@@ -78,22 +109,28 @@ Audio *audio_new(void) {
   a->conv_in = make_element(a->pipeline, "audioconvert");
   a->stretch = make_element(a->pipeline, "scaletempo");
   a->conv_out = make_element(a->pipeline, "audioconvert");
+  /* audioconvert does not change the sample rate. The resampler gives the sink
+   * a rate it accepts, which matters on devices with a fixed rate. */
+  a->resample = make_element(a->pipeline, "audioresample");
+  a->volume = make_element(a->pipeline, "volume");
   a->sink = make_element(a->pipeline, "autoaudiosink");
 
   if (!a->src || !a->decode || !a->conv_in || !a->stretch || !a->conv_out ||
-      !a->sink) {
+      !a->resample || !a->volume || !a->sink) {
     audio_free(a);
     return NULL;
   }
 
   if (!gst_element_link(a->src, a->decode) ||
-      !gst_element_link_many(a->conv_in, a->stretch, a->conv_out, a->sink,
-                             NULL)) {
+      !gst_element_link_many(a->conv_in, a->stretch, a->conv_out, a->resample,
+                             a->volume, a->sink, NULL)) {
     g_printerr("Failed to link static part of the pipeline\n");
     audio_free(a);
     return NULL;
   }
 
+  apply_stretch(a, 1.0);
+  set_volume(a, 1.0);
   g_signal_connect(a->decode, "pad-added", G_CALLBACK(on_pad_added), a);
   return a;
 }
@@ -122,6 +159,8 @@ bool audio_open(Audio *a, const char *path) {
   gst_element_set_state(a->pipeline, GST_STATE_NULL);
   g_object_set(a->src, "location", path, NULL);
   a->rate = 1.0;
+  apply_stretch(a, 1.0);
+  set_volume(a, 1.0);
   a->last_ms = 0;
   a->duration_ms = LYROLL_TIME_UNKNOWN;
   a->eos = false;
@@ -189,6 +228,12 @@ bool audio_set_rate(Audio *a, double rate) {
     pos = a->last_ms * GST_MSECOND; /* right after a seek: use its target */
   }
 
+  /* Ramp only while playing. Paused, there is no output to click. */
+  const bool ramp = a->playing;
+  if (ramp) {
+    ramp_volume(a, 1.0, 0.0);
+  }
+  apply_stretch(a, rate);
   gboolean ok = gst_element_seek(
       a->pipeline, rate, GST_FORMAT_TIME,
       (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE),
@@ -198,6 +243,10 @@ bool audio_set_rate(Audio *a, double rate) {
     a->eos = false;
   } else {
     g_printerr("Seek with rate %.2f was rejected\n", rate);
+    apply_stretch(a, a->rate); /* keep the settings matching the rate kept */
+  }
+  if (ramp) {
+    ramp_volume(a, 0.0, 1.0);
   }
   return ok;
 }
