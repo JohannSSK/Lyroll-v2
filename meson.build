@@ -21,6 +21,7 @@ gst = dependency('gstreamer-1.0')
 # libm is needed by anything using math.h. Do not rely on a static GLib/GTK
 # .pc file pulling it in transitively: on a distro build it is not there.
 libm = meson.get_compiler('c').find_library('m', required: false)
+threads = dependency('threads')
 gst_pbutils = dependency('gstreamer-pbutils-1.0')
 sqlite = dependency('sqlite3')
 
@@ -204,6 +205,16 @@ if get_option('tests')
     include_directories: inc,
   )
   test('stretch', test_stretch)
+
+  # Viewer protocol and server: stdlib + POSIX sockets/threads, no GLib.
+  viewer_sources = ['src/remote/viewer_proto.c', 'src/remote/viewer_server.c']
+  test_viewer = executable(
+    'test_viewer',
+    ['tests/test_viewer.c'] + viewer_sources,
+    include_directories: inc,
+    dependencies: [threads],
+  )
+  test('viewer', test_viewer)
 
   test_db = executable(
     'test_db',

@@ -32,10 +32,13 @@ The desktop shows a pairing code as a QR code, containing one URL:
 1. Viewer opens the WebSocket.
 2. Viewer sends `hello`.
 3. Desktop replies `welcome`, or `error` followed by a close.
+   If a viewer is already connected, a second one is refused before the
+   upgrade with an HTTP `409 Conflict` answer.
 4. Desktop sends `song` once when a song is loaded, then `playhead` updates.
 5. Either side may send `ping`; the other answers with `pong`. The viewer
    sends a `ping` every 5 s. Five seconds with no message from the desktop
    means the connection is stale: the viewer shows "disconnected" and retries.
+   The desktop closes a viewer that sends nothing for 15 s.
 
 The viewer never sends anything else. Edits, playback control, and library
 access are not in version 1.
@@ -113,5 +116,5 @@ own monotonic clock while `playing` is true.
   network (home, rehearsal space), and the desktop should say so in the
   settings text. HTTPS/WSS is a later version.
 - Lyrics are sent in the clear, including the song title.
-- One viewer per desktop in version 1. A second viewer is refused with
-  `bad_token` (the token is the single credential).
+- One viewer per desktop in version 1. A second viewer is refused with HTTP
+  `409 Conflict` before the upgrade.
