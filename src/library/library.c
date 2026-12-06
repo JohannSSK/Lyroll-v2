@@ -190,3 +190,118 @@ bool library_remove(Library *lib, const char *song_id, GError **error) {
   }
   return true;
 }
+
+/* ---- replacing the audio --------------------------------------------- */
+
+bool library_find_by_original_path(Library *lib, const char *src_path,
+                                   char **id) {
+  g_return_val_if_fail(lib != NULL && src_path != NULL && id != NULL, false);
+  *id = NULL;
+
+  /* The path the import would record, so the comparison is against what is
+   * stored rather than against how the user happened to type it. */
+  char *canonical = g_canonicalize_filename(src_path, NULL);
+
+  SongRecord *songs = NULL;
+  size_t count = 0;
+  if (!db_list_songs(lib->db, &songs, &count)) {
+    g_free(canonical);
+    return false;
+  }
+  bool found = false;
+  for (size_t i = 0; i < count; i++) {
+    if (songs[i].original_path != NULL &&
+        strcmp(songs[i].original_path, canonical) == 0) {
+      *id = g_strdup(songs[i].id);
+      found = true;
+      break;
+    }
+  }
+  song_records_free(songs, count);
+  g_free(canonical);
+  return found;
+}
+
+bool library_replace_audio(Library *lib, const char *song_id,
+                           const char *src_path, GError **error) {
+  g_return_val_if_fail(lib != NULL && song_id != NULL && src_path != NULL,
+                       false);
+
+  if (!g_file_test(src_path, G_FILE_TEST_IS_REGULAR)) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "File not found: %s",
+                src_path);
+    return false;
+  }
+
+  SongRecord existing = {0};
+  if (db_get_song(lib->db, song_id, &existing) != DB_OK) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Unknown song %s",
+                song_id);
+    return false;
+  }
+
+  char *dir = g_build_filename(lib->root, song_id, NULL);
+  char *dest = g_build_filename(dir, ASSET_FILE_NAME, NULL);
+  char *incoming = g_strconcat(dest, ".incoming", NULL);
+
+  /* 1. Copy the new audio in beside the old one. Nothing has changed yet if
+   * this fails. */
+  GFile *src = g_file_new_for_path(src_path);
+  GFile *tmp = g_file_new_for_path(incoming);
+  const gboolean copied =
+      g_file_copy(src, tmp, G_FILE_COPY_OVERWRITE, NULL, NULL, NULL, error);
+  g_object_unref(src);
+  g_object_unref(tmp);
+  if (!copied) {
+    g_free(incoming);
+    g_free(dest);
+    g_free(dir);
+    return false;
+  }
+
+  /* 2. Check the new file really is audio before committing to it, so a wrong
+   * choice in the file dialog is caught while the old file is still intact. */
+  const LyrollTimeMs duration = probe_duration(incoming);
+  if (duration <= 0) {
+    g_unlink(incoming);
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                "That file could not be read as audio.");
+    g_free(incoming);
+    g_free(dest);
+    g_free(dir);
+    return false;
+  }
+
+  /* 3. Swap. Renaming within one directory is atomic on every filesystem we
+   * support; a crash between the two renames leaves an .incoming file and an
+   * intact song, never a missing one. */
+  if (g_rename(incoming, dest) != 0) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                "Could not replace the audio file.");
+    g_unlink(incoming);
+    g_free(incoming);
+    g_free(dest);
+    g_free(dir);
+    return false;
+  }
+  g_free(incoming);
+
+  /* 4. Update the duration, which the scrubber and the last-line loop use.
+   * The id, title, letters and coroll flag stay untouched. */
+  char *abs_src = g_canonicalize_filename(src_path, NULL);
+  const bool recorded = db_update_song_audio(lib->db, song_id, abs_src, duration);
+  g_free(abs_src);
+  g_free(existing.id);
+  g_free(existing.title);
+  g_free(existing.asset_path);
+  g_free(existing.original_path);
+  g_free(dest);
+  g_free(dir);
+
+  if (!recorded) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                "The audio was replaced but its duration could not be saved.");
+    return false;
+  }
+  return true;
+}

@@ -46,6 +46,13 @@ bool db_list_songs(Db *db, SongRecord **out, size_t *count);
 /* Also deletes the song's letters (ON DELETE CASCADE). */
 DbStatus db_delete_song(Db *db, const char *id);
 
+/* Record where a song's audio now comes from and how long it is. Used when the
+ * audio is replaced: the id, title, letters and flags are not touched, because
+ * they describe the song rather than the file. */
+bool db_update_song_audio(Db *db, const char *id,
+                          const char *original_path,
+                          LyrollTimeMs duration_ms);
+
 void song_record_clear(SongRecord *song);
 void song_records_free(SongRecord *songs, size_t count);
 

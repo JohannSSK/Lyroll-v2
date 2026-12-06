@@ -571,3 +571,23 @@ bool db_save_settings(Db *db, const LyrollSettings *settings) {
   sqlite3_finalize(st);
   return ok;
 }
+
+bool db_update_song_audio(Db *db, const char *id,
+                          const char *original_path,
+                          LyrollTimeMs duration_ms) {
+  g_return_val_if_fail(db != NULL && id != NULL, false);
+  sqlite3_stmt *st = prepare(db->h, "UPDATE songs SET original_path = ?,"
+                                     " duration_ms = ? WHERE id = ?");
+  if (st == NULL) {
+    return false;
+  }
+  bool ok = bind_text(st, 1, original_path) &&
+            sqlite3_bind_int64(st, 2, duration_ms) == SQLITE_OK &&
+            bind_text(st, 3, id);
+  if (ok && sqlite3_step(st) != SQLITE_DONE) {
+    g_printerr("[db] update song audio failed: %s\n", sqlite3_errmsg(db->h));
+    ok = false;
+  }
+  sqlite3_finalize(st);
+  return ok;
+}

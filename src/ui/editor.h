@@ -4,6 +4,7 @@
 
 #include "audio/audio.h"
 #include "core/coroll.h"
+#include "core/loop.h"
 #include "core/lyric_buffer.h"
 #include "db/db.h"
 #include "library/library.h"
@@ -111,6 +112,54 @@ bool editor_can_undo(const Editor *editor);
 bool editor_can_redo(const Editor *editor);
 void editor_clear_letters(Editor *editor);
 
+/* ---- the practice passage ------------------------------------------- */
+
+/* Mark the start of a passage at the playhead (A). The next press of the
+ * same key marks the end (B); the song then repeats A..B. Works while
+ * playing, which is the only time you can hear where the phrase starts.
+ *
+ * Returns true when the passage is now active. */
+bool editor_loop_mark(Editor *editor);
+
+/* Loop a window around the playhead, one seek step long, without two presses.
+ * Replaces any passage already set. */
+void editor_loop_around_playhead(Editor *editor);
+
+/* Loop exactly one line of the take, start to start. This is the one-key way
+ * to drill the line you are looking at. */
+void editor_loop_line(Editor *editor, size_t line);
+
+/* Clear the passage; playback continues from where it is. */
+void editor_loop_clear(Editor *editor);
+
+/* The passage as set, for drawing it on the scrubber. */
+PracticeLoop editor_loop(const Editor *editor);
+
+/* Whether the user is part-way through marking a passage (A set, no B yet). */
+bool editor_loop_picking_b(const Editor *editor);
+
+/* Correct the timing of one letter without retyping it. `delta_ms` moves its
+ * corrected time; the raw keystroke time is never touched, and the move is
+ * clamped so the take stays in order. This is the fix for "one letter was
+ * mistimed but the rest of the take is fine".
+ *
+ * The change is undoable like any other edit. Returns true when the letter
+ * actually moved. */
+bool editor_nudge_letter(Editor *editor, size_t index, LyrollTimeMs delta_ms);
+
+/* Nudge the letter nearest the current playhead, which is what the keys do
+ * when nothing is selected. Returns the index moved, or (SIZE_MAX). */
+size_t editor_nudge_at_playhead(Editor *editor, LyrollTimeMs delta_ms);
+
+/* Shift every letter from `index` to the end, for a take that drifted as a
+ * whole after a certain point. Undoable. */
+bool editor_shift_timing_from(Editor *editor, size_t index,
+                             LyrollTimeMs delta_ms);
+
+/* Letter and time of the nth character of the take, for the status line. */
+bool editor_letter_at(const Editor *editor, size_t index, uint32_t *codepoint,
+                      LyrollTimeMs *corrected_ms);
+
 /* Transport, wired to the buttons but also callable from the app. */
 void editor_toggle_play(Editor *editor);
 void editor_seek_relative(Editor *editor, LyrollTimeMs delta_ms);
@@ -159,6 +208,12 @@ GtkWidget *editor_position_scale(Editor *editor);
 /* Refresh the status labels from the current audio + buffer state. Called by
  * the audio tick; exported so tests can drive it without a real song. */
 void editor_sync_status(Editor *editor);
+
+/* Put a one-off message in the status line ("Nudged letter 12 to 1840 ms").
+ * It replaces the usual status until the next edit or tick clears it, so the
+ * result of a key press is visible where the user is already looking. Passing
+ * NULL clears it. */
+void editor_report_status(Editor *editor, const char *message);
 
 /* What the highlight covers. The editor switches to words by itself once the
  * rate reaches 1x (a letter highlight flashes past too quickly to read at full

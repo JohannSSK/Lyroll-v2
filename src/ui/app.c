@@ -37,6 +37,8 @@ struct App {
   /* CoRoll report: what the finished take scored, line by line. */
   GtkWidget *report_box;
   GtkWidget *report_list;
+  /* The keyboard cheat sheet, a page like the others. */
+  GtkWidget *shortcuts_box;
   char *open_song_id;
   char *db_error;
 
@@ -52,6 +54,8 @@ struct App {
 static void show_settings_page(App *self, bool show);
 static void app_viewer_stop(App *self);
 static void app_show_report(App *self);
+static void app_show_shortcuts(App *self);
+static void app_prompt_replace_audio(App *self);
 static void app_prompt_export_lrc(App *self);
 
 /* A take just finished. Its timing is fresh in the user's mind, so this is
@@ -59,6 +63,98 @@ static void app_prompt_export_lrc(App *self);
 static void on_take_done(void *user_data) { app_show_report(user_data); }
 
 static void app_prompt_find_line(App *self);
+
+/* One row per shortcut: the action, its accelerator, and what it does in
+ * words. The accelerator is installed from this table and the cheat sheet is
+ * built from it, so a new key cannot be undocumented and a documented key
+ * cannot go missing. */
+typedef struct {
+  const char *action;
+  const char *accel;
+  const char *what;
+} Shortcut;
+
+static const Shortcut SHORTCUTS[] = {
+    {"toggle-play", "<primary>space", "Play or pause"},
+    {"save", "<primary>s", "Save the timing"},
+    {"undo", "<primary>z", "Undo the last change"},
+    {"redo", "<primary><shift>z", "Redo"},
+    {"back", "<primary>Left", "Seek back one step"},
+    {"forward", "<primary>Right", "Seek forward one step"},
+    {"previous-line", "<primary>Page_Up", "Previous lyric line"},
+    {"next-line", "<primary>Page_Down", "Next lyric line"},
+    {"find-line", "<primary>f", "Find a line"},
+    {"rate-slower", "<primary>Down", "Play slower"},
+    {"rate-faster", "<primary>Up", "Play faster"},
+    {"toggle-granularity", "<primary>g", "Highlight letters or words"},
+    {"coroll", "<primary>l", "Start a CoRoll take"},
+    {"coroll-restart", "<primary>r", "Restart the take"},
+    {"loop-mark", "<primary>a", "Mark A, then B, to loop"},
+    {"loop-line", "<primary><shift>a", "Loop the current line"},
+    {"loop-clear", "<primary><alt>a", "Clear the loop"},
+    {"replace-audio", "<primary><shift>o", "Replace the audio file"},
+    {"import", "<primary>o", "Import a song"},
+    {"remove", "<primary><shift>Delete", "Remove the song"},
+    {"clear-letters", "<primary><shift>BackSpace", "Clear all letters"},
+    {"export-lrc", "<primary><shift>e", "Export timing as .lrc"},
+    {"toggle-view-mode", "F11", "Fullscreen lyric view"},
+    {"toggle-viewer", "<primary><shift>v", "Share the song to the phone viewer"},
+    {"shortcuts", "F1", "This list"},
+    {"settings", "<primary>comma", "Settings"},
+};
+
+/* GTK's accelerator syntax is for machines. A person reading the sheet wants
+ * "Ctrl+Shift+E". */
+static char *accel_for_humans(const char *accel) {
+  GString *out = g_string_new(NULL);
+  const char *p = accel;
+  while (*p != '\0') {
+    if (*p == '<') {
+      const char *close = strchr(p, '>');
+      if (close == NULL) {
+        g_string_append_c(out, *p++);
+        continue;
+      }
+      char *token = g_strndup(p + 1, (gsize)(close - p - 1));
+      const char *word = token;
+      if (strcmp(token, "primary") == 0 || strcmp(token, "control") == 0) {
+        word = "Ctrl";
+      } else if (strcmp(token, "shift") == 0) {
+        word = "Shift";
+      } else if (strcmp(token, "alt") == 0) {
+        word = "Alt";
+      }
+      g_string_append(out, word);
+      g_string_append_c(out, '+');
+      g_free(token);
+      p = close + 1;
+      continue;
+    }
+    /* Key names are GTK's; these are the ones that do not read as themselves. */
+    struct {
+      const char *gtk;
+      const char *shown;
+    } const KEYS[] = {{"space", "Space"},          {"comma", ","},
+                      {"period", "."},             {"Delete", "Delete"},
+                      {"BackSpace", "Backspace"},  {"Page_Down", "Page Down"},
+                      {"Page_Up", "Page Up"},      {"parenleft", "["},
+                      {"parenright", "]"}};
+    bool matched = false;
+    for (size_t k = 0; k < G_N_ELEMENTS(KEYS); k++) {
+      const size_t n = strlen(KEYS[k].gtk);
+      if (strncmp(p, KEYS[k].gtk, n) == 0) {
+        g_string_append(out, KEYS[k].shown);
+        p += n;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      g_string_append_c(out, *p++);
+    }
+  }
+  return g_string_free(out, FALSE);
+}
 
 static void app_set_view_mode(App *self, bool view_mode) {
   if (view_mode && !editor_has_song(self->editor)) {
@@ -70,6 +166,10 @@ static void app_set_view_mode(App *self, bool view_mode) {
 
   editor_set_view_mode(self->editor, view_mode);
   gtk_widget_set_visible(song_list_widget(self->song_list), !view_mode);
+  GtkWidget *titlebar = gtk_window_get_titlebar(GTK_WINDOW(self->window));
+  if (titlebar != NULL) {
+    gtk_widget_set_visible(titlebar, !view_mode);
+  }
   if (view_mode) {
     gtk_window_fullscreen(GTK_WINDOW(self->window));
   } else {
@@ -140,6 +240,89 @@ void app_open_song(App *self, const char *song_id) {
   }
 }
 
+/* ---- replacing the audio --------------------------------------------- */
+
+/* An audio replacement waiting for the user to confirm it. The path and song
+ * id are captured now because the user can change selection meanwhile. */
+typedef struct PendingReplace {
+  App *app;
+  char *path;
+  char *song_id;
+} PendingReplace;
+
+static void pending_replace_free(PendingReplace *rep) {
+  if (rep == NULL) {
+    return;
+  }
+  g_free(rep->path);
+  g_free(rep->song_id);
+  g_free(rep);
+}
+
+/* Do the swap and reopen the song so the new audio is what plays. */
+static void do_replace(PendingReplace *rep) {
+  App *self = rep->app;
+  GError *error = NULL;
+  if (!library_replace_audio(self->library, rep->song_id, rep->path, &error)) {
+    GtkAlertDialog *alert = gtk_alert_dialog_new(
+        "The audio could not be replaced: %s",
+        error != NULL ? error->message : "unknown error");
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+    g_clear_error(&error);
+    pending_replace_free(rep);
+    return;
+  }
+
+  /* Reopen: the player may hold the old file open, and the old inode is gone
+   * now that the file was renamed over. */
+  char *id = g_strdup(rep->song_id);
+  app_refresh_library(self);
+  app_open_song(self, id);
+  g_free(id);
+  pending_replace_free(rep);
+}
+
+static void on_replace_confirmed(GObject *source, GAsyncResult *result,
+                                 gpointer user_data) {
+  PendingReplace *rep = user_data;
+  GError *error = NULL;
+  const int choice =
+      gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, &error);
+  g_clear_error(&error);
+  if (choice != 1) {
+    pending_replace_free(rep);
+    return;
+  }
+  do_replace(rep);
+}
+
+static void on_replace_audio_complete(GObject *source, GAsyncResult *result,
+                                      gpointer user_data) {
+  App *self = user_data;
+  GError *error = NULL;
+  GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result,
+                                            &error);
+  if (file == NULL) {
+    g_clear_error(&error); /* cancelled */
+    return;
+  }
+  char *path = g_file_get_path(file);
+  g_object_unref(file);
+  if (path == NULL) {
+    return;
+  }
+  if (!editor_has_song(self->editor)) {
+    g_free(path);
+    return;
+  }
+  PendingReplace *rep = g_new0(PendingReplace, 1);
+  rep->app = self;
+  rep->path = path;
+  rep->song_id = g_strdup(editor_song_id(self->editor));
+  do_replace(rep);
+}
+
 /* ---- import / remove ------------------------------------------------- */
 
 static void on_import_complete(GObject *source, GAsyncResult *result,
@@ -166,6 +349,32 @@ static void on_import_complete(GObject *source, GAsyncResult *result,
   if (path == NULL) {
     return;
   }
+
+  /* Already imported from this file? Offering to replace beats silently
+   * making a second entry the user cannot tell apart. */
+  char *existing = NULL;
+  const bool duplicate =
+      library_find_by_original_path(self->library, path, &existing) &&
+      existing != NULL;
+  if (duplicate) {
+    PendingReplace *rep = g_new0(PendingReplace, 1);
+    rep->app = self;
+    rep->path = path; /* ownership moves to the prompt */
+    rep->song_id = existing;
+
+    GtkAlertDialog *alert = gtk_alert_dialog_new(
+        "This file is already in the library. Replacing keeps the song's "
+        "name and its timing, and swaps only the audio.");
+    const char *buttons[] = {"Cancel", "Replace audio", NULL};
+    gtk_alert_dialog_set_buttons(alert, buttons);
+    gtk_alert_dialog_set_cancel_button(alert, 0);
+    gtk_alert_dialog_set_default_button(alert, 1);
+    gtk_alert_dialog_choose(alert, GTK_WINDOW(self->window), NULL,
+                            on_replace_confirmed, rep);
+    g_object_unref(alert);
+    return;
+  }
+  g_free(existing);
 
   GError *import_error = NULL;
   char *id = library_import(self->library, path, &import_error);
@@ -432,6 +641,71 @@ static void apply_settings(App *self) {
   if (self->split != NULL) {
     gtk_paned_set_position(GTK_PANED(self->split), self->settings.sidebar_width);
   }
+}
+
+/* ---- keyboard cheat sheet -------------------------------------------- */
+
+/* Lists every shortcut from the same table the accelerators come from. A
+ * grid, because two columns of text side by side are far easier to scan than
+ * a sentence per line. */
+static void app_show_shortcuts(App *self) {
+  if (self->stack == NULL) {
+    return;
+  }
+  if (self->shortcuts_box == NULL) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(box, 16);
+    gtk_widget_set_margin_end(box, 16);
+    gtk_widget_set_margin_top(box, 16);
+    gtk_widget_set_margin_bottom(box, 16);
+    gtk_widget_set_valign(box, GTK_ALIGN_START);
+
+    GtkWidget *title = gtk_label_new("Keyboard shortcuts");
+    gtk_widget_add_css_class(title, "title-2");
+    gtk_widget_set_halign(title, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(box), title);
+
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 24);
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
+    for (size_t i = 0; i < G_N_ELEMENTS(SHORTCUTS); i++) {
+      char *keys = accel_for_humans(SHORTCUTS[i].accel);
+      GtkWidget *key_label = gtk_label_new(keys);
+      gtk_widget_add_css_class(key_label, "monospace");
+      gtk_label_set_xalign(GTK_LABEL(key_label), 1.0f);
+      gtk_widget_set_halign(key_label, GTK_ALIGN_END);
+      gtk_grid_attach(GTK_GRID(grid), key_label, 0, (int)i, 1, 1);
+
+      GtkWidget *what = gtk_label_new(SHORTCUTS[i].what);
+      gtk_label_set_xalign(GTK_LABEL(what), 0.0f);
+      gtk_widget_set_halign(what, GTK_ALIGN_START);
+      gtk_grid_attach(GTK_GRID(grid), what, 1, (int)i, 1, 1);
+      g_free(keys);
+    }
+    gtk_box_append(GTK_BOX(box), grid);
+
+    /* Not in the table: these actions take a number, which an accelerator
+     * table cannot express in one row. */
+    GtkWidget *extra = gtk_label_new(
+        "[ and ] nudge the letter at the playhead 10 ms earlier or later. "
+        "Ctrl+[ shifts the whole rest of the take.");
+    gtk_widget_add_css_class(extra, "dim-label");
+    gtk_label_set_wrap(GTK_LABEL(extra), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(extra), 0.0f);
+    gtk_widget_set_margin_top(extra, 8);
+    gtk_box_append(GTK_BOX(box), extra);
+
+    GtkWidget *close = gtk_button_new_with_label("Close");
+    gtk_widget_set_halign(close, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(close, 8);
+    g_signal_connect_swapped(close, "clicked", G_CALLBACK(show_settings_page),
+                             self);
+    gtk_box_append(GTK_BOX(box), close);
+
+    self->shortcuts_box = box;
+    gtk_stack_add_named(GTK_STACK(self->stack), box, "shortcuts");
+  }
+  gtk_stack_set_visible_child_name(GTK_STACK(self->stack), "shortcuts");
 }
 
 /* ---- CoRoll report --------------------------------------------------- */
@@ -899,37 +1173,25 @@ static void on_toggle_viewer_action(GSimpleAction *action, GVariant *param,
 }
 
 static void add_actions(App *self) {
-  static const gchar *const app_shortcuts[][2] = {
-      {"save", "<primary>s"},
-      {"toggle-play", "<primary>space"},
-      {"rate-slower", "<primary>Down"},
-      {"rate-faster", "<primary>Up"},
-      {"back", "<primary>Left"},
-      {"forward", "<primary>Right"},
-      {"import", "<primary>o"},
-      {"remove", "<primary><shift>Delete"},
-      {"clear-letters", "<primary><shift>BackSpace"},
-      {"toggle-granularity", "<primary>g"},
-      {"coroll", "<primary>l"},
-      {"coroll-restart", "<primary>r"},
-      {"settings", "<primary>comma"},
-      {"toggle-view-mode", "F11"},
-      {"undo", "<primary>z"},
-      {"redo", "<primary><shift>z"},
-      {"next-line", "<primary>Page_Down"},
-      {"previous-line", "<primary>Page_Up"},
-      {"find-line", "<primary>f"},
-      {"export-lrc", "<primary><shift>e"},
-      {"toggle-viewer", "<primary><shift>v"},
-      {NULL, NULL},
-  };
-  for (size_t i = 0; app_shortcuts[i][0] != NULL; i++) {
-    const char *name = app_shortcuts[i][0];
-    const char *accels[] = {app_shortcuts[i][1], NULL};
-    char *action = g_strdup_printf("win.%s", name);
+  /* Installed from the one table, so the cheat sheet and the keys agree. */
+  for (size_t i = 0; i < G_N_ELEMENTS(SHORTCUTS); i++) {
+    const char *accels[] = {SHORTCUTS[i].accel, NULL};
+    char *action = g_strdup_printf("win.%s", SHORTCUTS[i].action);
     gtk_application_set_accels_for_action(self->gtk_app, action, accels);
     g_free(action);
   }
+
+  /* The bracket keys nudge a letter; a parameterised action needs its target
+   * spelled out in the accelerator's action name, which the table cannot
+   * express. */
+  const char *earlier[] = {"bracketleft", NULL};
+  const char *later[] = {"bracketright", NULL};
+  gtk_application_set_accels_for_action(self->gtk_app, "win.nudge(-10)",
+                                        earlier);
+  gtk_application_set_accels_for_action(self->gtk_app, "win.nudge(10)", later);
+  const char *shift[] = {"<primary>bracketleft", NULL};
+  gtk_application_set_accels_for_action(self->gtk_app, "win.shift-from",
+                                        shift);
 }
 
 static void on_save_action(GSimpleAction *action, GVariant *param,
@@ -1170,6 +1432,123 @@ static void on_find_line_action(GSimpleAction *action, GVariant *param,
   app_prompt_find_line((App *)user_data);
 }
 
+/* ---- loop, nudge, replace, shortcuts ---------------------------------- */
+
+/* A then B, on one key. Works while playing, so the phrase can be heard
+ * before B is chosen. */
+static void on_loop_mark_action(GSimpleAction *action, GVariant *param,
+                                gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_loop_mark(((App *)user_data)->editor);
+}
+
+/* Loop the line the playhead is on, in one press. */
+static void on_loop_line_action(GSimpleAction *action, GVariant *param,
+                                gpointer user_data) {
+  (void)action;
+  (void)param;
+  App *self = user_data;
+  editor_loop_line(self->editor, editor_current_line(self->editor));
+}
+
+static void on_loop_clear_action(GSimpleAction *action, GVariant *param,
+                                 gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_loop_clear(((App *)user_data)->editor);
+}
+
+/* Bracket keys nudge the letter nearest the playhead: "[" moves it earlier,
+ * "]" later. Reported in the status line so the user sees which letter moved
+ * and to when, instead of guessing whether the key did anything. */
+static void on_nudge_action(GSimpleAction *action, GVariant *param,
+                            gpointer user_data) {
+  (void)action;
+  App *self = user_data;
+  LyrollTimeMs delta = TIMING_NUDGE_MS;
+  if (param != NULL && g_variant_is_of_type(param, G_VARIANT_TYPE_INT32)) {
+    delta = (LyrollTimeMs)g_variant_get_int32(param);
+  }
+  const size_t index = editor_nudge_at_playhead(self->editor, delta);
+  if (index == (size_t)-1) {
+    editor_report_status(self->editor,
+                         "No letter close enough to the playhead to nudge.");
+    return;
+  }
+  uint32_t cp = 0;
+  LyrollTimeMs at = 0;
+  if (editor_letter_at(self->editor, index, &cp, &at)) {
+    char *msg = g_strdup_printf("Nudged letter %zu to %lld ms", index + 1,
+                                (long long)at);
+    editor_report_status(self->editor, msg);
+    g_free(msg);
+  }
+}
+
+/* Shift everything from the playhead onward: the fix for a take that drifts
+ * as a whole after one point. */
+static void on_shift_from_action(GSimpleAction *action, GVariant *param,
+                                 gpointer user_data) {
+  (void)action;
+  (void)param;
+  App *self = user_data;
+  const size_t from = timing_nearest_letter(editor_buffer(self->editor),
+                                            editor_song_ms(self->editor), 400);
+  if (from == (size_t)-1) {
+    editor_report_status(self->editor,
+                         "Put the playhead on the first letter to shift.");
+    return;
+  }
+  if (editor_shift_timing_from(self->editor, from, -TIMING_NUDGE_MS)) {
+    editor_report_status(self->editor,
+                         "Shifted the rest of the take 10 ms earlier.");
+  }
+}
+
+/* Ask for the replacement file, then swap it in. */
+static void app_prompt_replace_audio(App *self) {
+  if (!editor_has_song(self->editor)) {
+    GtkAlertDialog *alert =
+        gtk_alert_dialog_new("Open the song whose audio you want to replace.");
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+    return;
+  }
+  GtkFileDialog *dialog = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dialog, "Replace this song's audio");
+  GtkFileFilter *filter = gtk_file_filter_new();
+  gtk_file_filter_set_name(filter, "Audio files");
+  gtk_file_filter_add_pattern(filter, "*.mp3");
+  gtk_file_filter_add_pattern(filter, "*.wav");
+  gtk_file_filter_add_pattern(filter, "*.ogg");
+  gtk_file_filter_add_pattern(filter, "*.flac");
+  gtk_file_filter_add_mime_type(filter, "audio/*");
+  GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+  g_list_store_append(filters, filter);
+  gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+  gtk_file_dialog_set_default_filter(dialog, filter);
+  gtk_file_dialog_open(dialog, GTK_WINDOW(self->window), NULL,
+                       on_replace_audio_complete, self);
+  g_object_unref(filters);
+  g_object_unref(filter);
+  g_object_unref(dialog);
+}
+
+static void on_replace_action(GSimpleAction *action, GVariant *param,
+                              gpointer user_data) {
+  (void)action;
+  (void)param;
+  app_prompt_replace_audio((App *)user_data);
+}
+
+static void on_shortcuts_action(GSimpleAction *action, GVariant *param,
+                                gpointer user_data) {
+  (void)action;
+  (void)param;
+  app_show_shortcuts((App *)user_data);
+}
+
 static void install_window_actions(App *self) {
   /* Designated initialisers keep -Wmissing-field-initializers quiet and make
    * the unused GActionEntry fields explicit. */
@@ -1198,6 +1577,14 @@ static void install_window_actions(App *self) {
       {.name = "export-lrc", .activate = on_export_lrc_action},
       {.name = "report", .activate = on_report_action},
       {.name = "toggle-viewer", .activate = on_toggle_viewer_action},
+      {.name = "loop-mark", .activate = on_loop_mark_action},
+      {.name = "loop-line", .activate = on_loop_line_action},
+      {.name = "loop-clear", .activate = on_loop_clear_action},
+      {.name = "nudge", .activate = on_nudge_action,
+       .parameter_type = "i", .state = NULL, .change_state = NULL},
+      {.name = "shift-from", .activate = on_shift_from_action},
+      {.name = "replace-audio", .activate = on_replace_action},
+      {.name = "shortcuts", .activate = on_shortcuts_action},
   };
   /* Actions belong to the window so they only fire while it has focus. */
   GSimpleActionGroup *group = g_simple_action_group_new();
@@ -1298,6 +1685,22 @@ App *app_new(GtkApplication *gtk_app) {
   g_signal_connect_swapped(export_button, "clicked",
                            G_CALLBACK(app_prompt_export_lrc), self);
   gtk_header_bar_pack_end(GTK_HEADER_BAR(header), export_button);
+
+  GtkWidget *loop_button = gtk_button_new_with_label("Loop");
+  gtk_widget_set_tooltip_text(
+      loop_button,
+      "Mark A then B to loop a phrase (Ctrl+A); Ctrl+Shift+A loops the line");
+  gtk_widget_add_css_class(loop_button, "flat");
+  g_signal_connect_swapped(loop_button, "clicked", G_CALLBACK(editor_loop_mark),
+                           self->editor);
+  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), loop_button);
+
+  GtkWidget *shortcuts_button = gtk_button_new_with_label("?");
+  gtk_widget_set_tooltip_text(shortcuts_button, "Keyboard shortcuts (F1)");
+  gtk_widget_add_css_class(shortcuts_button, "flat");
+  g_signal_connect_swapped(shortcuts_button, "clicked",
+                           G_CALLBACK(app_show_shortcuts), self);
+  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), shortcuts_button);
 
   GtkWidget *report_button = gtk_button_new_with_label("Report");
   gtk_widget_set_tooltip_text(report_button,

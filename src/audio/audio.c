@@ -32,6 +32,18 @@ struct Audio {
 };
 
 /* Create an element and add it to the pipeline (the bin owns it after). */
+/* Like make_element, but a missing factory is not fatal. Some GStreamer
+ * installations ship without a plugin (a static registry, a minimal embedded
+ * build); the app must still play, just without that refinement. */
+static GstElement *make_optional_element(GstElement *pipeline,
+                                         const char *factory) {
+  GstElement *e = gst_element_factory_make(factory, NULL);
+  if (e != NULL) {
+    gst_bin_add(GST_BIN(pipeline), e);
+  }
+  return e;
+}
+
 static GstElement *make_element(GstElement *pipeline, const char *factory) {
   GstElement *e = gst_element_factory_make(factory, NULL);
   if (e == NULL) {
@@ -110,20 +122,37 @@ Audio *audio_new(void) {
   a->stretch = make_element(a->pipeline, "scaletempo");
   a->conv_out = make_element(a->pipeline, "audioconvert");
   /* audioconvert does not change the sample rate. The resampler gives the sink
-   * a rate it accepts, which matters on devices with a fixed rate. */
-  a->resample = make_element(a->pipeline, "audioresample");
+   * a rate it accepts, which matters on devices with a fixed rate. It is
+   * optional: without it the sink negotiates whatever the file has, which
+   * works on most devices and is far better than refusing to play at all.
+   *
+   * This used to be required, which made the whole app fail to start on any
+   * machine whose GStreamer lacked the plugin — a total outage from a
+   * refinement. */
+  a->resample = make_optional_element(a->pipeline, "audioresample");
   a->volume = make_element(a->pipeline, "volume");
   a->sink = make_element(a->pipeline, "autoaudiosink");
 
   if (!a->src || !a->decode || !a->conv_in || !a->stretch || !a->conv_out ||
-      !a->resample || !a->volume || !a->sink) {
+      !a->volume || !a->sink) {
     audio_free(a);
     return NULL;
   }
 
-  if (!gst_element_link(a->src, a->decode) ||
-      !gst_element_link_many(a->conv_in, a->stretch, a->conv_out, a->resample,
-                             a->volume, a->sink, NULL)) {
+  if (!gst_element_link(a->src, a->decode)) {
+    g_printerr("Failed to link the source to decodebin\n");
+    audio_free(a);
+    return NULL;
+  }
+  /* Link through the resampler when it exists, and straight past it when it
+   * does not, so one missing optional element cannot break the chain. */
+  bool linked =
+      (a->resample == NULL)
+          ? gst_element_link_many(a->conv_in, a->stretch, a->conv_out,
+                                  a->volume, a->sink, NULL)
+          : gst_element_link_many(a->conv_in, a->stretch, a->conv_out,
+                                  a->resample, a->volume, a->sink, NULL);
+  if (!linked) {
     g_printerr("Failed to link static part of the pipeline\n");
     audio_free(a);
     return NULL;

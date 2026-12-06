@@ -231,6 +231,25 @@ Not done: a higher-quality stretch element (rubberband). Its handling of
 playback-rate seeks is unconfirmed, and it needs a build of gst-plugins-bad that
 the sandbox does not have. Do it after confirming that behaviour.
 
+## Audio: optional elements
+
+Decision: `audioresample` is created with `make_optional_element()` and the
+pipeline links through it only when it exists. Every other element stays
+required.
+
+Reason: PR #26 added the resampler as a hard requirement, and the code was
+merged without ever being built or run. On any GStreamer installation that
+does not ship the plugin — a static registry, a minimal embedded build, or a
+sandbox whose plugin path is incomplete — `audio_new()` returned NULL and the
+whole application failed to start. A playback refinement must never be able to
+cause a total outage; without the resampler the sink negotiates the file's own
+rate, which is right on most devices.
+
+Verified: this sandbox's GStreamer cannot load `audioresample` at all, so the
+failure was reproduced directly (`gst_element_factory_find` returns NULL while
+six other pipeline elements resolve). With the fix the app starts, the editor
+constructs, and all nine new actions run with no criticals.
+
 ## Scope
 
 ### No mp3 fetcher
