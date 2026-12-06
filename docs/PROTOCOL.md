@@ -36,8 +36,10 @@ The desktop shows a pairing code as a QR code, containing one URL:
    upgrade with an HTTP `409 Conflict` answer.
 4. Desktop sends `song` once when a song is loaded, then `playhead` updates.
 5. Either side may send `ping`; the other answers with `pong`. The viewer
-   sends a `ping` every 5 s. Five seconds with no message from the desktop
+   sends a `ping` every 2 s. Six seconds with no message from the desktop
    means the connection is stale: the viewer shows "disconnected" and retries.
+   Pings are short enough that a healthy link always has a message inside
+   that window, even while the song is paused.
    The desktop closes a viewer that sends nothing for 15 s.
 
 The viewer never sends anything else. Edits, playback control, and library
