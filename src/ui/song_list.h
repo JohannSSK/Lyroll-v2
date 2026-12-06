@@ -46,5 +46,15 @@ void song_list_set_placeholder(SongList *list, const char *text);
 /* Enable/disable the Remove button (nothing selected -> disabled). */
 void song_list_set_removable(SongList *list, bool removable);
 
+/* Filter the rows by title. `query` follows the library's matching rule
+ * (core/search.h): substring, case-insensitive, empty shows everything.
+ * Provided for tests; the pane has its own search box. */
+void song_list_filter(SongList *list, const char *query);
+
+/* How many rows are currently shown, and how many songs are loaded. Exposed
+ * for tests: a filter that hides the wrong count is the bug worth catching. */
+size_t song_list_shown_count(const SongList *list);
+size_t song_list_song_count(const SongList *list);
+
 /* Index of the row for song_id, or -1. Exposed for tests. */
 int song_list_row_for_id(const SongList *list, const char *song_id);

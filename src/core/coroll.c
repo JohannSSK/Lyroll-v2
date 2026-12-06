@@ -1,5 +1,6 @@
 #include "core/coroll.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -249,4 +250,119 @@ bool coroll_result(const CoRoll *cr, LyricBuffer *out) {
  * warning in builds that inline everything else. */
 size_t coroll_chars_before(const LyricBuffer *lb, size_t byte) {
   return chars_before(lb, byte);
+}
+
+/* ---- scoring --------------------------------------------------------- */
+
+void coroll_report_free(CoRollReport *report) {
+  if (report == NULL) {
+    return;
+  }
+  free(report->lines);
+  memset(report, 0, sizeof *report);
+  report->worst_line = (size_t)-1;
+}
+
+void coroll_format_drift(char *out, size_t out_size, LyrollTimeMs drift_ms) {
+  if (out == NULL || out_size == 0) {
+    return;
+  }
+  const char sign = (drift_ms < 0) ? '-' : '+';
+  const long long magnitude = (drift_ms < 0) ? -drift_ms : drift_ms;
+  if (magnitude < 1000) {
+    (void)snprintf(out, out_size, "%c%lld ms", sign, magnitude);
+  } else {
+    /* Seconds, one decimal: "1.2 s" is easier to act on than "1234 ms". */
+    const long long tenths = (magnitude + 50) / 100;
+    (void)snprintf(out, out_size, "%c%lld.%lld s", sign, tenths / 10,
+                   tenths % 10);
+  }
+}
+
+bool coroll_report(const CoRoll *cr, CoRollReport *report) {
+  if (cr == NULL || report == NULL) {
+    return false;
+  }
+  memset(report, 0, sizeof *report);
+  report->worst_line = (size_t)-1;
+  if (cr->text.len == 0) {
+    return true;
+  }
+
+  /* Count lines first: one per newline, plus the text after the last one if
+   * it is not itself a newline. */
+  size_t line_total = 1;
+  for (size_t i = 0; i < cr->text.len; i++) {
+    if (cr->text.items[i].codepoint == '\n') {
+      line_total++;
+    }
+  }
+  if (cr->text.items[cr->text.len - 1].codepoint == '\n') {
+    line_total--;
+  }
+
+  CoRollLineScore *lines = calloc(line_total, sizeof *lines);
+  if (lines == NULL) {
+    return false;
+  }
+
+  long long drift_sum = 0; /* absolute, so an early and a late line do not
+                              cancel each other out */
+  size_t scored = 0;       /* lines that were actually performed */
+  size_t worst = (size_t)-1;
+  long long worst_abs = -1;
+  size_t line_index = 0;
+  size_t line_start = 0;
+
+  for (size_t i = 0; i <= cr->text.len; i++) {
+    const bool at_end = (i == cr->text.len);
+    if (!at_end && cr->text.items[i].codepoint != '\n') {
+      continue;
+    }
+    if (line_index >= line_total) {
+      break;
+    }
+
+    CoRollLineScore *line = &lines[line_index];
+    line->line_index = line_index;
+    line->char_count = i - line_start;
+    /* lrc_to_buffer() leaves each character carrying its line's anchor, so
+     * the first character's time is the anchor even after a take. */
+    line->anchor_ms = cr->text.items[line_start].raw_time_ms;
+    /* Typed time is only meaningful once that character was actually placed;
+     * an untyped line has not been performed, so it scores as "no data". */
+    const bool placed = (line_start < cr->text.len) &&
+                        cr->chars[line_start].placed;
+    if (placed) {
+      line->typed = true;
+      line->typed_ms = cr->chars[line_start].time_ms;
+      line->drift_ms = line->typed_ms - line->anchor_ms;
+      const long long magnitude =
+          line->drift_ms < 0 ? -line->drift_ms : line->drift_ms;
+      drift_sum += magnitude;
+      scored++;
+      if (magnitude > worst_abs) {
+        worst_abs = magnitude;
+        worst = line_index;
+      }
+    } else {
+      line->typed = false;
+      line->typed_ms = line->anchor_ms;
+      line->drift_ms = 0;
+    }
+
+    line_index++;
+    line_start = i + 1;
+    if (at_end) {
+      break;
+    }
+  }
+
+  report->lines = lines;
+  report->count = line_index;
+  if (scored > 0) {
+    report->mean_abs_drift_ms = (LyrollTimeMs)(drift_sum / (long long)scored);
+  }
+  report->worst_line = worst;
+  return true;
 }

@@ -99,3 +99,45 @@ size_t coroll_line_count(const CoRoll *cr);
  * character carrying the song time it was typed at. `out` is cleared first.
  * Returns false only on out-of-memory. */
 bool coroll_result(const CoRoll *cr, LyricBuffer *out);
+
+/* ---- how well the take went ------------------------------------------ */
+
+/* How one line of a finished take compares with its anchor. A take is
+ * performed against an .lrc, so each line has an intended start time; the
+ * difference between that and where the user actually started the line is
+ * what to practise. */
+typedef struct {
+  size_t line_index;      /* 0-based; matches coroll_line_of_cursor() - 1 */
+  LyrollTimeMs anchor_ms; /* when the .lrc said the line starts */
+  LyrollTimeMs typed_ms;  /* when its first character was actually typed */
+  LyrollTimeMs drift_ms;  /* typed - anchor: positive is late */
+  size_t char_count;      /* characters on the line, excluding the newline */
+  /* False when the line's first character was never typed. Such a line has
+   * no drift to judge, and counting it as on time would flatter the take. */
+  bool typed;
+} CoRollLineScore;
+
+typedef struct {
+  CoRollLineScore *lines;
+  size_t count;
+
+  /* Mean of |drift| across the lines, in ms. The headline number: "you were
+   * typically 60 ms out". Zero when there are no lines. */
+  LyrollTimeMs mean_abs_drift_ms;
+
+  /* The worst line by |drift|, or (size_t)-1 when there are no lines. */
+  size_t worst_line;
+} CoRollReport;
+
+/* Score a finished take against its anchors. The anchors are kept in the
+ * take's own text when it came from an .lrc (coroll_begin() fills them), so
+ * this needs nothing else. Returns false on out-of-memory; on failure
+ * `report` is zeroed. */
+bool coroll_report(const CoRoll *cr, CoRollReport *report);
+
+void coroll_report_free(CoRollReport *report);
+
+/* The same drift as a human reads it: "-40 ms", "+1.2 s". `out` needs
+ * COROLL_DRIFT_TEXT_MAX bytes. */
+#define COROLL_DRIFT_TEXT_MAX 24
+void coroll_format_drift(char *out, size_t out_size, LyrollTimeMs drift_ms);

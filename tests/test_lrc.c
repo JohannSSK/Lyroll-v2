@@ -201,6 +201,109 @@ static void test_unicode_count(void) {
   lrc_free(&lrc);
 }
 
+/* Writing is only useful if what it writes parses back identically. That is
+ * the whole contract, so test it against the real parser rather than against
+ * an expected string. */
+static void test_write_round_trip(void) {
+  const LrcOutLine lines[] = {
+      {"first line", 0},
+      {"second line", 1234},
+      {"a longer one here", 61500},
+      {"after a minute", 125990},
+  };
+  const size_t line_count = sizeof lines / sizeof *lines;
+  char *text = lrc_write(lines, line_count);
+  assert(text != NULL);
+
+  Lrc back;
+  lrc_init(&back);
+  assert(lrc_parse(text, &back));
+  assert(back.len == line_count);
+  for (size_t i = 0; i < line_count; i++) {
+    assert(strcmp(back.lines[i].text, lines[i].text) == 0);
+    /* Hundredths only: the file cannot hold finer than 10 ms. */
+    assert(back.lines[i].time_ms == (lines[i].time_ms / 10) * 10);
+  }
+  lrc_free(&back);
+  free(text);
+}
+
+/* A take's timing comes from the buffer, so this is the path the UI uses. */
+static void test_write_from_buffer(void) {
+  LyricBuffer lb;
+  lb_init(&lb);
+  assert(lb_push(&lb, 'o', 500));
+  assert(lb_push(&lb, 'k', 600));
+  assert(lb_push(&lb, '\n', 700));
+  assert(lb_push(&lb, 'n', 2000));
+  assert(lb_push(&lb, 'o', 2100));
+
+  LrcOutLine *lines = NULL;
+  size_t count = 0;
+  assert(lrc_lines_from_buffer(&lb, &lines, &count));
+  assert(count == 2);
+  assert(strcmp(lines[0].text, "ok") == 0);
+  assert(lines[0].time_ms == 500);
+  assert(strcmp(lines[1].text, "no") == 0);
+  assert(lines[1].time_ms == 2000);
+
+  char *text = lrc_write(lines, count);
+  assert(text != NULL);
+  assert(strstr(text, "[00:00.50]ok\n") != NULL);
+  assert(strstr(text, "[00:02.00]no\n") != NULL);
+
+  free(text);
+  lrc_out_lines_free(lines, count);
+  lb_free(&lb);
+}
+
+/* A take with one line and no trailing Enter still writes that line. */
+static void test_write_last_line_without_enter(void) {
+  LyricBuffer lb;
+  lb_init(&lb);
+  assert(lb_push(&lb, 'x', 42));
+  LrcOutLine *lines = NULL;
+  size_t count = 0;
+  assert(lrc_lines_from_buffer(&lb, &lines, &count));
+  assert(count == 1);
+  assert(strcmp(lines[0].text, "x") == 0);
+  assert(lines[0].time_ms == 42);
+  lrc_out_lines_free(lines, count);
+  lb_free(&lb);
+}
+
+/* An empty take writes an empty file rather than NULL: saving nothing is a
+ * choice, crashing is not. */
+static void test_write_empty(void) {
+  char *text = lrc_write(NULL, 0);
+  assert(text != NULL);
+  assert(text[0] == '\0');
+  free(text);
+
+  LyricBuffer lb;
+  lb_init(&lb);
+  LrcOutLine *lines = NULL;
+  size_t count = 123;
+  assert(lrc_lines_from_buffer(&lb, &lines, &count));
+  assert(count == 0);
+  assert(lines == NULL);
+  lrc_out_lines_free(lines, count);
+  lb_free(&lb);
+}
+
+/* Times are formatted the way the parser reads them, including the widths. */
+static void test_format_time(void) {
+  char out[LRC_TIME_TEXT_MAX];
+  lrc_format_time(out, sizeof out, 0);
+  assert(strcmp(out, "[00:00.00]") == 0);
+  lrc_format_time(out, sizeof out, 9);
+  assert(strcmp(out, "[00:00.00]") == 0); /* no rounding up */
+  lrc_format_time(out, sizeof out, 12345);
+  assert(strcmp(out, "[00:12.34]") == 0);
+  lrc_format_time(out, sizeof out, 600000);
+  assert(strcmp(out, "[10:00.00]") == 0);
+}
+
 int main(void) {
   test_basic();
   test_fractions();
@@ -217,6 +320,11 @@ int main(void) {
   test_to_buffer();
   test_to_buffer_with_times();
   test_unicode_count();
+  test_write_round_trip();
+  test_write_from_buffer();
+  test_write_last_line_without_enter();
+  test_write_empty();
+  test_format_time();
   printf("ok\n");
   return 0;
 }

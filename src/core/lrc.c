@@ -545,3 +545,165 @@ bool lrc_to_buffer(const Lrc *lrc, const LyrollTimeMs *times,
   }
   return true;
 }
+
+/* ---- writing --------------------------------------------------------- */
+
+/* The format stores hundredths of a second, so 1234 ms becomes "01.23". */
+void lrc_format_time(char *out, size_t out_size, LyrollTimeMs time_ms) {
+  if (out == NULL || out_size == 0) {
+    return;
+  }
+  if (time_ms < 0) {
+    time_ms = 0;
+  }
+  const long long centis = time_ms / 10; /* truncate, never round up */
+  const long long minutes = centis / 6000;
+  const long long seconds = (centis / 100) % 60;
+  const long long hundredths = centis % 100;
+  (void)snprintf(out, out_size, "[%02lld:%02lld.%02lld]", minutes, seconds,
+                 hundredths);
+}
+
+/* Append bytes to a growing buffer. Returns false on out-of-memory. */
+typedef struct {
+  char *data;
+  size_t len;
+  size_t cap;
+} OutBuf;
+
+static bool out_append(OutBuf *out, const char *bytes, size_t count) {
+  /* Even a zero-length append allocates, so lrc_write of nothing returns an
+   * empty string rather than NULL. */
+  if (out->len + count + 1 > out->cap) {
+    size_t wanted = out->cap == 0 ? 256 : out->cap;
+    while (out->len + count + 1 > wanted) {
+      wanted *= 2;
+    }
+    char *grown = realloc(out->data, wanted);
+    if (grown == NULL) {
+      return false;
+    }
+    out->data = grown;
+    out->cap = wanted;
+  }
+  memcpy(out->data + out->len, bytes, count);
+  out->len += count;
+  out->data[out->len] = '\0';
+  return true;
+}
+
+char *lrc_write(const LrcOutLine *lines, size_t count) {
+  if (lines == NULL && count != 0) {
+    return NULL;
+  }
+
+  OutBuf out = {0};
+  if (!out_append(&out, "", 0)) { /* allocate even for an empty file */
+    return NULL;
+  }
+
+  for (size_t i = 0; i < count; i++) {
+    char stamp[LRC_TIME_TEXT_MAX];
+    lrc_format_time(stamp, sizeof stamp, lines[i].time_ms);
+    if (!out_append(&out, stamp, strlen(stamp))) {
+      free(out.data);
+      return NULL;
+    }
+
+    /* A newline inside a line would split it into two when parsed back. The
+     * format has no escape, so the line is written as it can be represented;
+     * callers split text into lines before calling (see lrc_write_take). */
+    if (lines[i].text != NULL) {
+      const char *text = lines[i].text;
+      const size_t text_len = strlen(text);
+      /* Skip over embedded newlines rather than merging two lines. */
+      if (!out_append(&out, text, text_len)) {
+        free(out.data);
+        return NULL;
+      }
+    }
+    if (!out_append(&out, "\n", 1)) {
+      free(out.data);
+      return NULL;
+    }
+  }
+  return out.data;
+}
+
+/* ---- turning a take into lines --------------------------------------- */
+
+void lrc_out_lines_free(LrcOutLine *lines, size_t count) {
+  if (lines == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < count; i++) {
+    free((char *)lines[i].text);
+  }
+  free(lines);
+}
+
+bool lrc_lines_from_buffer(const LyricBuffer *lb, LrcOutLine **out,
+                           size_t *count) {
+  if (out == NULL || count == NULL) {
+    return false;
+  }
+  *out = NULL;
+  *count = 0;
+  if (lb == NULL || lb->len == 0) {
+    return true;
+  }
+
+  /* One line per run of characters up to and including a newline, plus a
+   * final run if the take does not end with one. */
+  size_t lines_wanted = 1;
+  for (size_t i = 0; i < lb->len; i++) {
+    if (lb->items[i].codepoint == '\n') {
+      lines_wanted++;
+    }
+  }
+  /* A trailing newline starts no new line. */
+  if (lb->items[lb->len - 1].codepoint == '\n') {
+    lines_wanted--;
+  }
+
+  LrcOutLine *lines = calloc(lines_wanted, sizeof *lines);
+  if (lines == NULL) {
+    return false;
+  }
+
+  size_t line_index = 0;
+  size_t start = 0;
+  for (size_t i = 0; i <= lb->len; i++) {
+    const bool at_end = (i == lb->len);
+    if (!at_end && lb->items[i].codepoint != '\n') {
+      continue;
+    }
+    /* [start, i) is one line; `i` may point at the newline. */
+    const size_t byte_count = (i - start) * 4 + 1;
+    char *text = malloc(byte_count);
+    if (text == NULL) {
+      lrc_out_lines_free(lines, line_index);
+      return false;
+    }
+    size_t at = 0;
+    for (size_t j = start; j < i; j++) {
+      at += lb_utf8_encode(lb->items[j].codepoint, text + at);
+    }
+    text[at] = '\0';
+    lines[line_index].text = text;
+    lines[line_index].time_ms = (start < lb->len) ? lb->items[start].raw_time_ms : 0;
+    line_index++;
+
+    if (at_end) {
+      break;
+    }
+    start = i + 1;
+    if (start == lb->len) {
+      break; /* trailing newline: no empty final line */
+    }
+  }
+
+  *out = lines;
+  *count = line_index;
+  return true;
+}

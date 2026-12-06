@@ -4,7 +4,10 @@
 #include <string.h>
 
 #include "core/coroll.h"
+#include "core/edit_history.h"
+#include "core/lines.h"
 #include "core/lrc.h"
+#include "core/search.h"
 #include "settings/settings.h"
 #include "ui/lyric_render.h"
 /* Playback rates offered by the UI. Down to 0.25x so there is room to type
@@ -83,6 +86,9 @@ struct Editor {
   LyrollGranularity granularity;
   bool view_mode;
   bool dirty;
+  /* Undo/redo over the take. Snapshots of the buffer, not the audio: taking
+   * back a letter must not need a re-take. */
+  EditHistory history;
   bool ticking; /* the audio tick is installed on our behalf */
   unsigned tick_count;
   char last_error[256];
@@ -95,6 +101,8 @@ struct Editor {
 
   EditorDirtyFn dirty_fn;
   void *dirty_data;
+  EditorTakeDoneFn take_done_fn;
+  void *take_done_data;
 };
 
 static void editor_update_render_params(Editor *self);
@@ -141,6 +149,16 @@ static void push_render_buffer(Editor *self) {
   lyric_render_set_buffer(self->render, &self->buffer);
   lyric_render_set_writing(self->render,
                            self->view_mode && self->buffer.coroll);
+}
+
+/* After any change to the take: redraw, mark unsaved, and offer it for undo.
+ * One place, so no mutation site can forget to be undoable. */
+static void after_buffer_change(Editor *self) {
+  push_render_buffer(self);
+  mark_dirty(self);
+  editor_sync_status(self);
+  /* A failed commit only costs an undo step, never the take. */
+  (void)history_commit(&self->history, &self->buffer);
 }
 
 /* ---- status ---------------------------------------------------------- */
@@ -354,9 +372,158 @@ void editor_type_codepoint(Editor *self, uint32_t codepoint) {
   if (!lb_push_full(&self->buffer, codepoint, raw, corrected)) {
     return;
   }
-  push_render_buffer(self);
-  mark_dirty(self);
+  after_buffer_change(self);
+}
+
+/* ---- exporting ------------------------------------------------------- */
+
+char *editor_suggested_lrc_name(const Editor *self) {
+  if (self == NULL || !editor_has_song(self)) {
+    return NULL;
+  }
+  const char *title =
+      (self->song_title != NULL && self->song_title[0] != '\0')
+          ? self->song_title
+          : "lyrics";
+  GString *safe = g_string_new(NULL);
+  for (const char *p = title; *p != '\0'; p++) {
+    /* Keep the name usable on every filesystem: no separators or colons. */
+    const char c = *p;
+    if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+        c == '"' || c == '<' || c == '>' || c == '|') {
+      g_string_append_c(safe, '_');
+    } else {
+      g_string_append_c(safe, c);
+    }
+  }
+  if (safe->len == 0) {
+    g_string_append(safe, "lyrics");
+  }
+  g_string_append(safe, ".lrc");
+  return g_string_free(safe, FALSE);
+}
+
+bool editor_export_lrc(Editor *self, const char *path, GError **error) {
+  g_return_val_if_fail(self != NULL && path != NULL, false);
+  g_return_val_if_fail(error == NULL || *error == NULL, false);
+
+  LrcOutLine *lines = NULL;
+  size_t count = 0;
+  if (!lrc_lines_from_buffer(&self->buffer, &lines, &count)) {
+    g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_NOMEM,
+                "Not enough memory to prepare the file.");
+    return false;
+  }
+  if (count == 0) {
+    lrc_out_lines_free(lines, count);
+    g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_INVAL,
+                "There is nothing to export: the take is empty.");
+    return false;
+  }
+
+  char *text = lrc_write(lines, count);
+  lrc_out_lines_free(lines, count);
+  if (text == NULL) {
+    g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_NOMEM,
+                "Not enough memory to write the file.");
+    return false;
+  }
+
+  GError *write_error = NULL;
+  /* replace_contents with no temp file: this is a small text file next to a
+   * database, and a half-written one is recoverable by exporting again. */
+  const bool ok = g_file_set_contents(path, text, -1, &write_error);
+  g_free(text);
+  if (!ok) {
+    g_propagate_error(error, write_error);
+  }
+  return ok;
+}
+
+size_t editor_line_count(const Editor *self) {
+  if (self == NULL || !editor_has_song(self)) {
+    return 0;
+  }
+  return lines_count(&self->buffer);
+}
+
+size_t editor_current_line(const Editor *self) {
+  if (self == NULL || !editor_has_song(self)) {
+    return 0;
+  }
+  return lines_at_time(&self->buffer, editor_song_ms(self));
+}
+
+size_t editor_seek_to_line(Editor *self, size_t line) {
+  if (self == NULL || !editor_has_song(self)) {
+    return 0;
+  }
+  const size_t count = lines_count(&self->buffer);
+  if (count == 0) {
+    return 0;
+  }
+  if (line >= count) {
+    line = count - 1;
+  }
+  const LyrollTimeMs start = lines_start_time(&self->buffer, line);
+  /* Seeks are clamped by the audio engine, but a negative start (a corrected
+   * time before zero) would be nonsense to ask for. */
+  (void)audio_seek_ms(self->audio, start < 0 ? 0 : start);
   editor_sync_status(self);
+  return line;
+}
+
+size_t editor_seek_line_step(Editor *self, int direction) {
+  if (self == NULL || !editor_has_song(self)) {
+    return 0;
+  }
+  const size_t count = lines_count(&self->buffer);
+  if (count == 0) {
+    return 0;
+  }
+  const size_t current = lines_at_time(&self->buffer, editor_song_ms(self));
+  const size_t target = (direction >= 0) ? lines_next(current, count)
+                                         : lines_previous(current, count);
+  return editor_seek_to_line(self, target);
+}
+
+size_t editor_find_line(const Editor *self, const char *query) {
+  if (self == NULL || !editor_has_song(self) || query == NULL) {
+    return (size_t)-1;
+  }
+  if (query[0] == '\0' || lines_count(&self->buffer) == 0) {
+    return (size_t)-1;
+  }
+  char *utf8 = lb_to_utf8(&self->buffer);
+  if (utf8 == NULL) {
+    return (size_t)-1;
+  }
+
+  /* UTF-8 never contains a '\n' byte inside a multibyte sequence, so the
+   * lines can be split on the byte string directly. That keeps this O(n)
+   * instead of re-encoding each line. */
+  size_t found = (size_t)-1;
+  size_t line = 0;
+  const char *line_start = utf8;
+  for (const char *p = utf8; *p != '\0'; p++) {
+    const bool at_newline = (*p == '\n');
+    if (!at_newline && p[1] != '\0') {
+      continue;
+    }
+    /* [line_start, p) is the line; include the byte at p when it is text. */
+    const char *line_end = at_newline ? p : p + 1;
+    char *line_text = g_strndup(line_start, (gsize)(line_end - line_start));
+    const bool hit = search_matches(line_text, query);
+    g_free(line_text);
+    if (hit) {
+      found = line;
+      break;
+    }
+    line++;
+    line_start = at_newline ? p + 1 : p;
+  }
+  g_free(utf8);
+  return found;
 }
 
 LyrollTimeMs editor_seek_step(const Editor *self) {
@@ -499,10 +666,62 @@ void editor_backspace(Editor *self) {
     return;
   }
   if (lb_pop(&self->buffer)) {
-    push_render_buffer(self);
-    mark_dirty(self);
-    editor_sync_status(self);
+    after_buffer_change(self);
   }
+}
+
+/* ---- undo/redo ------------------------------------------------------- */
+
+/* Replace the take with a history state and repaint. The history itself is
+ * not committed: this state is already in it, and committing it again would
+ * make undo a no-op by rewriting the branch. */
+static void restore_from_history(Editor *self, const LyricBuffer *state) {
+  lb_free(&self->buffer);
+  self->buffer = *state;
+  /* The snapshot is now owned by the editor, not the caller. */
+  ((LyricBuffer *)state)->items = NULL;
+  ((LyricBuffer *)state)->len = 0;
+  ((LyricBuffer *)state)->cap = 0;
+
+  push_render_buffer(self);
+  mark_dirty(self);
+  editor_sync_status(self);
+}
+
+bool editor_undo(Editor *self) {
+  g_return_val_if_fail(self != NULL, false);
+  if (!editor_has_song(self)) {
+    return false;
+  }
+  LyricBuffer state;
+  if (!history_undo(&self->history, &state)) {
+    return false;
+  }
+  restore_from_history(self, &state);
+  return true;
+}
+
+bool editor_redo(Editor *self) {
+  g_return_val_if_fail(self != NULL, false);
+  if (!editor_has_song(self)) {
+    return false;
+  }
+  LyricBuffer state;
+  if (!history_redo(&self->history, &state)) {
+    return false;
+  }
+  restore_from_history(self, &state);
+  return true;
+}
+
+bool editor_can_undo(const Editor *self) {
+  return self != NULL && editor_has_song(self) &&
+         history_can_undo(&self->history);
+}
+
+bool editor_can_redo(const Editor *self) {
+  return self != NULL && editor_has_song(self) &&
+         history_can_redo(&self->history);
 }
 
 /* ---- CoRoll ---------------------------------------------------------- */
@@ -649,6 +868,9 @@ static bool editor_coroll_advance(Editor *self, bool whole_word) {
     (void)audio_pause(self->audio);
     coroll_finish(self->take, now);
     coroll_push(self);
+    if (self->take_done_fn != NULL) {
+      self->take_done_fn(self->take_done_data);
+    }
   }
   return true;
 }
@@ -739,6 +961,64 @@ void editor_focus_text(Editor *self) {
   gtk_widget_grab_focus(self->lyric_area);
 }
 
+bool editor_coroll_report(const Editor *self, CoRollReport *report) {
+  g_return_val_if_fail(report != NULL, false);
+  if (self == NULL || self->take == NULL) {
+    return false;
+  }
+  return coroll_report(self->take, report);
+}
+
+bool editor_coroll_report_line(const Editor *self,
+                               const CoRollReport *report, size_t index,
+                               char **out) {
+  g_return_val_if_fail(out != NULL, false);
+  *out = NULL;
+  if (self == NULL || report == NULL || index >= report->count) {
+    return false;
+  }
+  const CoRollLineScore *line = &report->lines[index];
+
+  /* The words of that line, from the take's fixed text. */
+  char *text = lb_to_utf8(&self->take->text);
+  if (text == NULL) {
+    return false;
+  }
+  const char *start = text;
+  size_t seen = 0;
+  while (*start != '\0' && seen < line->line_index) {
+    start = strchr(start, '\n');
+    if (start == NULL) {
+      break;
+    }
+    start++;
+    seen++;
+  }
+  char *words = (start != NULL) ? g_strndup(start, strcspn(start, "\n"))
+                                : g_strdup("");
+  g_free(text);
+
+  if (!line->typed) {
+    *out = g_strdup_printf("%zu. %s: not typed", line->line_index + 1, words);
+    g_free(words);
+    return true;
+  }
+
+  char drift[COROLL_DRIFT_TEXT_MAX];
+  coroll_format_drift(drift, sizeof drift, line->drift_ms);
+  const char *judgement = (line->drift_ms > 0)   ? "late"
+                          : (line->drift_ms < 0) ? "early"
+                                                  : "on time";
+  if (line->drift_ms == 0) {
+    *out = g_strdup_printf("%zu. %s: on time", line->line_index + 1, words);
+  } else {
+    *out = g_strdup_printf("%zu. %s: %s %s", line->line_index + 1, words,
+                           drift, judgement);
+  }
+  g_free(words);
+  return true;
+}
+
 bool editor_coroll_finish(Editor *self) {
   if (self == NULL || self->take == NULL || self->take->complete) {
     return false;
@@ -797,9 +1077,7 @@ void editor_clear_letters(Editor *self) {
     return;
   }
   lb_clear(&self->buffer);
-  push_render_buffer(self);
-  mark_dirty(self);
-  editor_sync_status(self);
+  after_buffer_change(self);
 }
 
 /* ---- persistence ----------------------------------------------------- */
@@ -1145,6 +1423,7 @@ Editor *editor_new(Audio *audio, Library *library, Db *db) {
   self->timing = timing_default_params();
   self->granularity = LYROLL_GRANULARITY_LETTER;
   lb_init(&self->buffer);
+  history_init(&self->history);
   self->render = lyric_render_new();
   self->lyric_area = lyric_render_widget(self->render);
   self->font_size = SETTINGS_DEFAULT_EDITOR_FONT;
@@ -1273,6 +1552,7 @@ void editor_free(Editor *self) {
     audio_set_tick(self->audio, 0, NULL, NULL);
   }
   lyric_render_free(self->render); /* the GtkWidget goes with a parent */
+  history_free(&self->history);
   lb_free(&self->buffer);
   g_free(self->song_id);
   g_free(self->song_title);
@@ -1304,6 +1584,13 @@ void editor_set_dirty_callback(Editor *self, EditorDirtyFn fn,
   g_return_if_fail(self != NULL);
   self->dirty_fn = fn;
   self->dirty_data = user_data;
+}
+
+void editor_set_take_done_callback(Editor *self, EditorTakeDoneFn fn,
+                                   void *user_data) {
+  g_return_if_fail(self != NULL);
+  self->take_done_fn = fn;
+  self->take_done_data = user_data;
 }
 
 /* A song that cannot be played must not stay open: typing into it would stamp
@@ -1358,6 +1645,9 @@ bool editor_open_song(Editor *self, const SongRecord *song) {
    * freshly inserted song has none yet, so fall back to the record. */
   self->buffer.coroll = song->coroll || self->buffer.coroll;
   push_render_buffer(self);
+  /* A new song starts a new history: undoing into the previous song's take
+   * would be a way to lose work in both. */
+  (void)history_reset(&self->history, &self->buffer);
 
   gtk_label_set_text(GTK_LABEL(self->title_label), self->song_title);
   gtk_label_set_text(GTK_LABEL(self->save_label), "saved");
@@ -1420,6 +1710,7 @@ void editor_close_song(Editor *self) {
   self->dirty = false;
   lb_clear(&self->buffer);
   push_render_buffer(self);
+  (void)history_reset(&self->history, &self->buffer);
   if (self->title_label != NULL) {
     gtk_label_set_text(GTK_LABEL(self->title_label), "No song open");
   }

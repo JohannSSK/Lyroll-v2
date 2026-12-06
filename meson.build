@@ -28,8 +28,11 @@ sqlite = dependency('sqlite3')
 core = static_library(
   'lyroll_core',
   'src/core/coroll.c',
+  'src/core/edit_history.c',
+  'src/core/lines.c',
   'src/core/lrc.c',
   'src/core/lyric_buffer.c',
+  'src/core/search.c',
   include_directories: inc,
 )
 
@@ -152,6 +155,30 @@ if get_option('tests')
     link_with: [core],
   )
   test('lrc', test_lrc)
+
+  test_edit_history = executable(
+    'test_edit_history',
+    'tests/test_edit_history.c',
+    include_directories: inc,
+    link_with: [core],
+  )
+  test('edit_history', test_edit_history)
+
+  test_lines = executable(
+    'test_lines',
+    'tests/test_lines.c',
+    include_directories: inc,
+    link_with: [core],
+  )
+  test('lines', test_lines)
+
+  test_search = executable(
+    'test_search',
+    'tests/test_search.c',
+    include_directories: inc,
+    link_with: [core],
+  )
+  test('search', test_search)
 
   test_coroll = executable(
     'test_coroll',

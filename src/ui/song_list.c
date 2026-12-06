@@ -2,6 +2,8 @@
 
 #include <string.h>
 
+#include "core/search.h"
+
 struct SongList {
   GtkWidget *box;
   GtkWidget *list;
@@ -9,6 +11,13 @@ struct SongList {
   GtkWidget *import_button;
   GtkWidget *remove_button;
   char *selected_id;
+
+  /* Every song, and the filter over them. The rows are rebuilt from the
+   * snapshot on each query change, so filtering never loses a song: the
+   * snapshot is the truth and the list is a view of it. */
+  SongRecord *songs;
+  size_t song_count;
+  GtkWidget *search_entry;
 
   SongListOpenFn open_fn;
   SongListImportFn import_fn;
@@ -22,6 +31,8 @@ struct SongList {
  * data) and the two labels. Keeping the id on the row avoids parallel
  * arrays. */
 #define ROW_SONG_ID "lyroll-song-id"
+
+static void on_search_changed(GtkEditable *editable, gpointer user_data);
 
 static void on_row_selected(GtkListBox *box, GtkListBoxRow *row,
                             gpointer user_data) {
@@ -75,6 +86,14 @@ SongList *song_list_new(void) {
   gtk_widget_set_halign(heading, GTK_ALIGN_START);
   gtk_box_append(GTK_BOX(list->box), heading);
 
+  list->search_entry = gtk_entry_new();
+  gtk_entry_set_placeholder_text(GTK_ENTRY(list->search_entry), "Search songs");
+  gtk_widget_set_tooltip_text(list->search_entry,
+                              "Filter the library by title");
+  g_signal_connect(list->search_entry, "changed",
+                   G_CALLBACK(on_search_changed), list);
+  gtk_box_append(GTK_BOX(list->box), list->search_entry);
+
   GtkWidget *scroller = gtk_scrolled_window_new();
   gtk_widget_set_vexpand(scroller, TRUE);
   gtk_widget_set_size_request(scroller, 260, -1);
@@ -125,6 +144,13 @@ void song_list_free(SongList *list) {
     return;
   }
   g_free(list->selected_id);
+  for (size_t i = 0; i < list->song_count; i++) {
+    g_free(list->songs[i].id);
+    g_free(list->songs[i].title);
+    g_free(list->songs[i].asset_path);
+    g_free(list->songs[i].original_path);
+  }
+  g_free(list->songs);
   g_free(list);
 }
 
@@ -181,27 +207,80 @@ static GtkWidget *make_row(const SongRecord *song) {
   return box;
 }
 
-void song_list_set_songs(SongList *list, const SongRecord *songs, size_t count,
-                         const char *selected_id) {
-  g_return_if_fail(list != NULL);
+/* One row per song that passes the filter. Keeps the current selection when
+ * that song is still shown, so typing in the search box does not close the
+ * song being edited. */
+static void rebuild_rows(SongList *list, const char *keep_selected) {
   list->busy = true;
   clear_rows(list);
-  for (size_t i = 0; i < count; i++) {
+
+  const char *query = (list->search_entry != NULL)
+                          ? gtk_editable_get_text(GTK_EDITABLE(list->search_entry))
+                          : NULL;
+  size_t shown = 0;
+  for (size_t i = 0; i < list->song_count; i++) {
+    if (!search_matches(list->songs[i].title, query)) {
+      continue;
+    }
     GtkWidget *row = gtk_list_box_row_new();
-    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), make_row(&songs[i]));
-    g_object_set_data_full(G_OBJECT(row), ROW_SONG_ID, g_strdup(songs[i].id),
-                           g_free);
+    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row),
+                               make_row(&list->songs[i]));
+    g_object_set_data_full(G_OBJECT(row), ROW_SONG_ID,
+                           g_strdup(list->songs[i].id), g_free);
     gtk_list_box_append(GTK_LIST_BOX(list->list), row);
+    shown++;
   }
-  gtk_widget_set_visible(list->placeholder, count == 0);
+  gtk_widget_set_visible(list->placeholder, shown == 0);
   list->busy = false;
 
   gtk_widget_set_sensitive(list->remove_button, FALSE);
   g_free(list->selected_id);
   list->selected_id = NULL;
-  if (selected_id != NULL) {
-    song_list_select(list, selected_id);
+  if (keep_selected != NULL) {
+    song_list_select(list, keep_selected);
+    if (list->selected_id == NULL) {
+      /* Filtered out: the song stays open, but nothing is highlighted. */
+      gtk_widget_set_sensitive(list->remove_button, FALSE);
+    }
   }
+}
+
+static void on_search_changed(GtkEditable *editable, gpointer user_data) {
+  (void)editable;
+  SongList *list = user_data;
+  char *selected = g_strdup(list->selected_id);
+  rebuild_rows(list, selected);
+  g_free(selected);
+}
+
+void song_list_set_songs(SongList *list, const SongRecord *songs, size_t count,
+                         const char *selected_id) {
+  g_return_if_fail(list != NULL);
+
+  /* Take a copy: the filter re-renders from it later. */
+  for (size_t i = 0; i < list->song_count; i++) {
+    g_free(list->songs[i].id);
+    g_free(list->songs[i].title);
+    g_free(list->songs[i].asset_path);
+    g_free(list->songs[i].original_path);
+  }
+  g_free(list->songs);
+  list->songs = NULL;
+  list->song_count = 0;
+
+  if (songs != NULL && count > 0) {
+    list->songs = g_new0(SongRecord, count);
+    list->song_count = count;
+    for (size_t i = 0; i < count; i++) {
+      list->songs[i] = songs[i];
+      list->songs[i].id = g_strdup(songs[i].id);
+      list->songs[i].title = g_strdup(songs[i].title);
+      list->songs[i].asset_path = g_strdup(songs[i].asset_path);
+      list->songs[i].original_path = g_strdup(songs[i].original_path);
+    }
+  }
+
+  rebuild_rows(list, selected_id);
 }
 
 int song_list_row_for_id(const SongList *list, const char *song_id) {
@@ -256,4 +335,29 @@ void song_list_set_removable(SongList *list, bool removable) {
   g_return_if_fail(list != NULL);
   gtk_widget_set_sensitive(list->remove_button,
                            removable && list->selected_id != NULL);
+}
+
+void song_list_filter(SongList *list, const char *query) {
+  g_return_if_fail(list != NULL);
+  if (list->search_entry == NULL) {
+    return;
+  }
+  gtk_editable_set_text(GTK_EDITABLE(list->search_entry),
+                        query != NULL ? query : "");
+}
+
+size_t song_list_shown_count(const SongList *list) {
+  if (list == NULL || list->list == NULL) {
+    return 0;
+  }
+  size_t rows = 0;
+  for (GtkWidget *row = gtk_widget_get_first_child(list->list); row != NULL;
+       row = gtk_widget_get_next_sibling(row)) {
+    rows++;
+  }
+  return rows;
+}
+
+size_t song_list_song_count(const SongList *list) {
+  return (list != NULL) ? list->song_count : 0;
 }

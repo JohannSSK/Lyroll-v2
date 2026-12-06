@@ -47,6 +47,12 @@ void lb_clear(LyricBuffer *lb);
  * keep history is an open decision for FORMAT.md. */
 bool lb_pop(LyricBuffer *lb);
 
+/* Encode one code point as UTF-8 into `out`, which must have room for 4
+ * bytes. Returns the number of bytes written (1..4); an invalid code point
+ * becomes '?'. Exposed so the .lrc writer and the buffer agree byte for byte
+ * instead of keeping two encoders. */
+size_t lb_utf8_encode(uint32_t cp, char *out);
+
 /* Newly allocated, NUL-terminated UTF-8 string of the whole buffer.
  * Caller frees with free(). Returns NULL on out-of-memory. */
 char *lb_to_utf8(const LyricBuffer *lb);

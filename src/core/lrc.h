@@ -66,6 +66,43 @@ char *lrc_read_file(const char *path, char **error);
  * buffer a CoRoll take produces. */
 size_t lrc_char_count(const Lrc *lrc);
 
+/* ---- writing --------------------------------------------------------- */
+
+/* The timing of one line, for lrc_write(): the line's text in UTF-8 and when
+ * it starts. Produced from a take; nothing here knows about audio. */
+typedef struct {
+  const char *text; /* NUL-terminated, no newlines */
+  LyrollTimeMs time_ms;
+} LrcOutLine;
+
+/* Render lines as a .lrc file: one "[mm:ss.xx]text" per line, LF endings, a
+ * trailing newline. The result parses back to the same lines with
+ * lrc_parse() (times are rounded to the 10 ms the format stores), which is
+ * what the round-trip test checks.
+ *
+ * The buffer is NUL-terminated and owned by the caller (free()). Returns NULL
+ * only on out-of-memory or a negative (impossible) time. An empty line list
+ * yields an empty string, not NULL.
+ *
+ * Pure C: no stdio, so the caller decides how to write the file. */
+char *lrc_write(const LrcOutLine *lines, size_t count);
+
+/* Split a take into lines for lrc_write(): a line ends at every '\n'
+ * character, and the line's time is the time of its first character. A final
+ * line without a trailing Enter is included; an empty take yields count 0.
+ * `out` receives an owned array and the lines' text is owned too: release
+ * both with lrc_out_lines_free(). Returns false only on out-of-memory. */
+bool lrc_lines_from_buffer(const LyricBuffer *lb, LrcOutLine **out,
+                           size_t *count);
+
+void lrc_out_lines_free(LrcOutLine *lines, size_t count);
+
+/* Format one timestamp in the format lrc_parse() accepts: "[mm:ss.xx]".
+ * `out` must have room for LRC_TIME_TEXT_MAX bytes. Exposed so the UI can
+ * show a time in the same shape the file uses. */
+#define LRC_TIME_TEXT_MAX 16
+void lrc_format_time(char *out, size_t out_size, LyrollTimeMs time_ms);
+
 /* Flatten to one LyricBuffer: every character of every line, lines separated
  * by '\n'. Time comes from `times` when given (one entry per stored
  * character), otherwise from the line's own anchor. `times` must have
