@@ -208,6 +208,29 @@ same state.
 Reason: two players would drift apart. One source of truth for position
 and current letter.
 
+## Playback quality
+
+### Stretch settings depend on the rate, and rate changes ramp
+
+Decision: the scaletempo settings (stride, overlap, search) come from one
+table in `src/audio/stretch.c`, keyed on the playback rate. A rate change
+ramps the output down over 40 ms, seeks, and ramps back up. The sink chain
+gets an `audioresample` before the output, and a `volume` element for the
+ramp.
+
+Reason: the defaults suit near-normal speed. At 0.25x and 0.5x the stretch
+artefacts are most audible, so slower rates get a longer search and more
+overlap. The ramp hides the click from the flushing seek. The resampler gives
+the sink a rate it accepts on fixed-rate devices.
+
+Status: the table values are starting points, not measured. They must be tuned
+by ear before anyone relies on them. The ramp blocks the main thread for 40 ms
+on each rate change while playing; that is a known cost.
+
+Not done: a higher-quality stretch element (rubberband). Its handling of
+playback-rate seeks is unconfirmed, and it needs a build of gst-plugins-bad that
+the sandbox does not have. Do it after confirming that behaviour.
+
 ## Scope
 
 ### No mp3 fetcher
