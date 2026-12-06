@@ -20,7 +20,8 @@
  *   [mm:ss]text           same, no fraction.
  *   [offset:+300]         shifts every stamp later by 300 ms (negative works).
  *   [ti:] [ar:] [al:] [by:] [re:] [ve:] [length:]
- *                         metadata; ignored.
+ *                         metadata; ti/ar/al/by are kept for writing back,
+ *                         the rest is ignored.
  *   [xx:yy.zz][aa:bb.cc]text
  *                         several stamps on one line: the text is emitted
  *                         once per stamp, so repeated choruses line up.
@@ -41,10 +42,21 @@ typedef struct {
   LyrollTimeMs time_ms;
 } LrcLine;
 
+/* Metadata tags, kept so a file can be written back with the identity it came
+ * with. NULL means the tag was absent, which is different from empty. */
+typedef struct {
+  char *title;  /* [ti:] */
+  char *artist; /* [ar:] */
+  char *album;  /* [al:] */
+  char *author; /* [by:] */
+} LrcMeta;
+
 typedef struct {
   LrcLine *lines;
   size_t len;
   size_t cap;
+  /* Tags that appeared in the source, or all-NULL when there were none. */
+  LrcMeta meta;
 } Lrc;
 
 void lrc_init(Lrc *lrc);
@@ -53,7 +65,11 @@ void lrc_free(Lrc *lrc);
 /* Parse `text` (a whole .lrc file, NUL-terminated). Lines are sorted by time;
  * entries with equal times keep file order. Returns true when at least one
  * line with text was found. On failure nothing is left behind and `lrc` is
- * empty. */
+ * empty.
+ *
+ * `lrc` may be uninitialised, as the struct gets overwritten; but an Lrc that
+ * already holds a parse must be lrc_free()d first, or its lines and tags are
+ * leaked. */
 bool lrc_parse(const char *text, Lrc *lrc);
 
 /* Read a file from disk into a NUL-terminated buffer. Handles UTF-8 BOM and
@@ -75,17 +91,21 @@ typedef struct {
   LyrollTimeMs time_ms;
 } LrcOutLine;
 
-/* Render lines as a .lrc file: one "[mm:ss.xx]text" per line, LF endings, a
- * trailing newline. The result parses back to the same lines with
- * lrc_parse() (times are rounded to the 10 ms the format stores), which is
- * what the round-trip test checks.
+/* Render lines as a .lrc file: optional metadata header, then one
+ * "[mm:ss.xx]text" per line, LF endings, a trailing newline. `meta` may be
+ * NULL, and any tag inside it may be NULL; absent tags are omitted rather than
+ * written empty, so a file with no metadata stays that way.
+ *
+ * What this writes, lrc_parse() reads back to the same lines and metadata;
+ * times are truncated to the 10 ms the format can hold, which is the only
+ * difference the round trip is allowed to make.
  *
  * The buffer is NUL-terminated and owned by the caller (free()). Returns NULL
- * only on out-of-memory or a negative (impossible) time. An empty line list
- * yields an empty string, not NULL.
+ * only on out-of-memory. An empty line list yields an empty string, not NULL.
  *
  * Pure C: no stdio, so the caller decides how to write the file. */
-char *lrc_write(const LrcOutLine *lines, size_t count);
+char *lrc_write(const LrcOutLine *lines, size_t count,
+                const LrcMeta *meta);
 
 /* Split a take into lines for lrc_write(): a line ends at every '\n'
  * character, and the line's time is the time of its first character. A final

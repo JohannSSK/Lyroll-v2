@@ -30,6 +30,7 @@ core = static_library(
   'src/core/coroll.c',
   'src/core/edit_history.c',
   'src/core/lines.c',
+  'src/core/loop.c',
   'src/core/lrc.c',
   'src/core/lyric_buffer.c',
   'src/core/search.c',
@@ -179,6 +180,14 @@ if get_option('tests')
     link_with: [core],
   )
   test('search', test_search)
+
+  test_loop = executable(
+    'test_loop',
+    'tests/test_loop.c',
+    include_directories: inc,
+    link_with: [core],
+  )
+  test('loop', test_loop)
 
   test_coroll = executable(
     'test_coroll',

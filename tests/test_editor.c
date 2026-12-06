@@ -1124,6 +1124,124 @@ static void test_song_list_filter(void) {
   song_list_free(l);
 }
 
+/* The practice passage, driven through the editor the way the keys do. */
+static void test_practice_loop(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-loop-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  GtkWidget *win = gtk_window_new();
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  gtk_window_set_child(GTK_WINDOW(win), editor_widget(ed));
+  assert(editor_open_song(ed, &song));
+
+  /* Nothing set: no loop, so `finished` never wraps. */
+  g_assert_false(editor_loop(ed).active);
+
+  /* A then B. The first press only marks the start, so the second can be
+   * chosen while the phrase plays. */
+  assert(!editor_loop_mark(ed));
+  assert(editor_loop_picking_b(ed));
+  assert(editor_loop(ed).active);
+
+  /* Move on and mark the end. */
+  (void)audio_seek_ms(audio, 1500);
+  assert(editor_loop_mark(ed));
+  assert(!editor_loop_picking_b(ed));
+  const PracticeLoop l = editor_loop(ed);
+  assert(l.start_ms == 0);
+  assert(l.end_ms == 1500);
+
+  /* A passage can be set while paused, which is when it is easy to be exact. */
+  assert(!loop_finished(&l, 1000));
+
+  /* Looping a line uses the take's own timings. */
+  for (int i = 0; i < 4; i++) {
+    editor_type_codepoint(ed, 'a');
+  }
+  editor_type_codepoint(ed, '\n');
+  for (int i = 0; i < 100 && editor_song_ms(ed) < 2000; i++) {
+    g_usleep(50 * 1000);
+  }
+  editor_type_codepoint(ed, 'b');
+  editor_loop_line(ed, 0);
+  const PracticeLoop line0 = editor_loop(ed);
+  assert(line0.active);
+  assert(line0.end_ms > line0.start_ms);
+
+  /* Clearing leaves no loop but does not stop playback. */
+  editor_loop_clear(ed);
+  g_assert_false(editor_loop(ed).active);
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  editor_free(ed);
+  audio_free(audio);
+  library_free(lib);
+  db_close(db);
+  g_free(db_path);
+  g_free(dir);
+}
+
+/* Nudging a letter through the editor is undoable, like any other edit. */
+static void test_nudge_is_undoable(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-nudge-XXXXXX", &error);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  Library *lib = library_open(db, dir);
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  GtkWidget *win = gtk_window_new();
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  gtk_window_set_child(GTK_WINDOW(win), editor_widget(ed));
+  assert(editor_open_song(ed, &song));
+
+  editor_type_codepoint(ed, 'a');
+  for (int i = 0; i < 100 && editor_song_ms(ed) < 1000; i++) {
+    g_usleep(50 * 1000);
+  }
+  editor_type_codepoint(ed, 'b');
+
+  const LyrollTimeMs before = editor_buffer(ed)->items[1].corrected_time_ms;
+  const LyrollTimeMs raw_before = editor_buffer(ed)->items[1].raw_time_ms;
+  assert(editor_nudge_letter(ed, 1, TIMING_NUDGE_MS));
+
+  uint32_t cp = 0;
+  LyrollTimeMs after = 0;
+  assert(editor_letter_at(ed, 1, &cp, &after));
+  assert(after == before + TIMING_NUDGE_MS);
+  /* The keystroke time is history and must not move. */
+  assert(editor_buffer(ed)->items[1].raw_time_ms == raw_before);
+
+  /* Undo puts the timing back. */
+  assert(editor_undo(ed));
+  assert(editor_buffer(ed)->items[1].corrected_time_ms == before);
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  editor_free(ed);
+  audio_free(audio);
+  library_free(lib);
+  db_close(db);
+  g_free(db_path);
+  g_free(dir);
+}
+
 int main(void) {
   ensure_display();
   test_headless_cycle();
@@ -1139,6 +1257,8 @@ int main(void) {
   test_undo_and_line_navigation();
   test_coroll_report_and_export();
   test_song_list_filter();
+  test_practice_loop();
+  test_nudge_is_undoable();
   printf("ok\n");
   return 0;
 }

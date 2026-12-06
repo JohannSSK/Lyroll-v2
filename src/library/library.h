@@ -29,3 +29,27 @@ char *library_song_path(Library *lib, const char *song_id, GError **error);
 
 /* Remove the row (and its letters) and the asset directory. */
 bool library_remove(Library *lib, const char *song_id, GError **error);
+
+/* Find a song already imported from the same original file, so re-importing
+ * can offer to replace it instead of adding a duplicate. Compares canonical
+ * paths, so "/music/a.mp3" and "/music/../music/a.mp3" are the same song.
+ * Fills `*id` with an owned string and returns true when found. */
+bool library_find_by_original_path(Library *lib, const char *src_path,
+                                   char **id);
+
+/* Replace a song's audio while keeping its id, title, letters and CoRoll flag.
+ *
+ * This is for the case that has no good workaround: the file was re-encoded,
+ * or a better rip turned up, and the timing you spent an evening on belongs to
+ * the song, not to the bytes on disk. Re-importing would make a second entry
+ * and orphan the timing; removing first would delete it.
+ *
+ * The order matters. The new audio is copied to a temporary name beside the
+ * old one, the database row is updated, and only then is the old file
+ * replaced. A failure at any step leaves the song exactly as it was, so this
+ * can never leave a row pointing at nothing.
+ *
+ * Returns a new sound path in `*new_path` (owned by the caller, may be NULL)
+ * and true on success. */
+bool library_replace_audio(Library *lib, const char *song_id,
+                           const char *src_path, GError **error);
