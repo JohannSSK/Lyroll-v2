@@ -35,15 +35,26 @@ jobs:
 
       # Meson counts a skipped test (exit 77) as passing. A skip here means a
       # test that should run did not, so fail on it and list the results.
+      # Meson counts a skipped test (exit 77) as passing. A skip here means a
+      # test that should run did not, so fail on it. Each result is also written
+      # as an annotation, so the outcome can be read without the job log.
       - name: Fail if any test was skipped
         run: |
           python3 - <<'PY'
           import json, sys
-          results = json.load(open("build/meson-logs/testlog.json"))
+          try:
+              results = json.load(open("build/meson-logs/testlog.json"))
+          except Exception as e:
+              print(f"::error::cannot read testlog.json: {e}")
+              sys.exit(1)
+          bad = []
           for r in results:
-              print(f"{r['result']:8} {r['name']}")
-          skipped = [r['name'] for r in results if r['result'] == 'SKIP']
-          if skipped:
-              print("skipped:", ", ".join(skipped))
+              name = r.get("name", "?")
+              res = r.get("result", "?")
+              print(f"::notice::{name}: {res}")
+              if res not in ("OK", "EXPECTEDFAIL"):
+                  bad.append(f"{name}={res}")
+          if bad:
+              print("::error::tests not passing: " + ", ".join(bad))
               sys.exit(1)
           PY
