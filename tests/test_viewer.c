@@ -1,6 +1,8 @@
 #define _DEFAULT_SOURCE
 #undef NDEBUG /* asserts must stay active in every build type */
 
+#include "core/lyric_buffer.h"
+#include "remote/viewer_feed.h"
 #include "remote/viewer_proto.h"
 #include "remote/viewer_server.h"
 
@@ -209,6 +211,42 @@ static const void *find_bytes(const void *hay, size_t hay_len,
   return NULL;
 }
 
+/* ---- feeding the server from editor state ---- */
+
+static void test_feed(void) {
+  LyricBuffer lb;
+  lb_init(&lb);
+  assert(lb_push_full(&lb, 'h', 1000, 1200));
+  assert(lb_push_full(&lb, 10, 1500, 1600));
+  ViewerLetter *letters = NULL;
+  size_t n = 0;
+  assert(viewer_feed_letters(&lb, &letters, &n));
+  assert(n == 2);
+  assert(letters[0].idx == 0 && letters[0].cp == 'h' && letters[0].t_ms == 1200);
+  assert(letters[1].idx == 1 && letters[1].cp == 10 && letters[1].t_ms == 1600);
+  free(letters);
+  lb_free(&lb);
+
+  LyricBuffer empty;
+  lb_init(&empty);
+  assert(viewer_feed_letters(&empty, &letters, &n));
+  assert(n == 0 && letters == NULL);
+  lb_free(&empty);
+
+  /* Playhead policy: first send always; paused sends only on a change;
+   * playing sends about every 200 ms, and at once on a seek or a rate change. */
+  ViewerPlayheadFeed f = {0};
+  assert(viewer_feed_playhead_due(&f, 0, false, 1.0, 0));
+  assert(!viewer_feed_playhead_due(&f, 0, false, 1.0, 50));
+  assert(viewer_feed_playhead_due(&f, 4000, false, 1.0, 60));  /* paused seek */
+  assert(viewer_feed_playhead_due(&f, 4000, true, 1.0, 70));   /* play */
+  assert(!viewer_feed_playhead_due(&f, 4033, true, 1.0, 103)); /* on the clock */
+  assert(viewer_feed_playhead_due(&f, 4233, true, 1.0, 270));  /* 200 ms */
+  assert(viewer_feed_playhead_due(&f, 9000, true, 1.0, 290));  /* seek */
+  assert(viewer_feed_playhead_due(&f, 9000, true, 0.5, 300));  /* rate */
+  assert(!viewer_feed_playhead_due(&f, 9005, true, 0.5, 310)); /* on the clock */
+}
+
 /* ---- a real socket session ---- */
 
 typedef struct {
@@ -377,6 +415,7 @@ static void test_session(void) {
   assert(viewer_json_get_string(w, "pc", pc, sizeof pc));
   assert(strcmp(pc, "Test PC") == 0);
   free(w);
+  assert(viewer_server_has_viewer(s));
 
   char *song = expect_text(&c, "song");
   char title[64];
@@ -445,6 +484,24 @@ static void test_session(void) {
   viewer_server_stop(s);
 }
 
+static void test_fingerprint(void) {
+  LyricBuffer lb;
+  lb_init(&lb);
+  const uint64_t empty = viewer_feed_fingerprint(&lb, "id", "T");
+  assert(viewer_feed_fingerprint(&lb, "id", "T") == empty);
+  assert(lb_push_full(&lb, 'a', 100, 100));
+  const uint64_t one = viewer_feed_fingerprint(&lb, "id", "T");
+  assert(one != empty);
+  /* A changed time alone must change it: that is a retimed letter. */
+  lb.items[0].corrected_time_ms = 101;
+  assert(viewer_feed_fingerprint(&lb, "id", "T") != one);
+  assert(viewer_feed_fingerprint(&lb, "other", "T") !=
+         viewer_feed_fingerprint(&lb, "id", "T"));
+  assert(viewer_feed_fingerprint(&lb, "id", NULL) !=
+         viewer_feed_fingerprint(&lb, "id", "T"));
+  lb_free(&lb);
+}
+
 int main(void) {
   test_sha1();
   test_ws_accept();
@@ -452,6 +509,8 @@ int main(void) {
   test_frames();
   test_messages();
   test_token_and_url();
+  test_feed();
+  test_fingerprint();
   test_session();
   puts("VIEWER_OK");
   return 0;

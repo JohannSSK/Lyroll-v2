@@ -88,6 +88,28 @@ audio_lib = static_library(
 )
 
 # GTK layers.
+# Phone viewer: protocol, server and feed. Stdlib and POSIX only (no GLib), so
+# it builds and is tested without the GTK stack.
+remote_lib = static_library(
+  'lyroll_remote',
+  [
+    'src/remote/viewer_proto.c',
+    'src/remote/viewer_server.c',
+    'src/remote/viewer_feed.c',
+  ],
+  include_directories: inc,
+  dependencies: [threads, libm],
+  link_with: core,
+)
+
+# QR code generator, vendored from Project Nayuki (MIT). See its README.
+qr_inc = include_directories('third_party/qrcodegen')
+qr_lib = static_library(
+  'qrcodegen',
+  'third_party/qrcodegen/qrcodegen.c',
+  include_directories: qr_inc,
+)
+
 ui_lib = static_library(
   'lyroll_ui',
   [
@@ -97,10 +119,10 @@ ui_lib = static_library(
     'src/ui/settings_dialog.c',
     'src/ui/song_list.c',
   ],
-  include_directories: inc,
-  dependencies: [gtk, glib, libm],
+  include_directories: [inc, qr_inc],
+  dependencies: [gtk, glib, libm, threads],
   link_with: [core, render_lib, timing, settings_lib, db_lib, library_lib,
-              audio_lib],
+              audio_lib, remote_lib, qr_lib],
 )
 
 executable(
@@ -207,12 +229,17 @@ if get_option('tests')
   test('stretch', test_stretch)
 
   # Viewer protocol and server: stdlib + POSIX sockets/threads, no GLib.
-  viewer_sources = ['src/remote/viewer_proto.c', 'src/remote/viewer_server.c']
+  viewer_sources = [
+    'src/remote/viewer_proto.c',
+    'src/remote/viewer_server.c',
+    'src/remote/viewer_feed.c',
+    'src/core/lyric_buffer.c',
+  ]
   test_viewer = executable(
     'test_viewer',
     ['tests/test_viewer.c'] + viewer_sources,
     include_directories: inc,
-    dependencies: [threads],
+    dependencies: [threads, libm],
   )
   test('viewer', test_viewer)
 

@@ -295,3 +295,43 @@ No code exists yet on either side, so nothing is built or tested. The protocol
 is checked only by reading it. Each message needs a test on the desktop side,
 and the viewer needs a test against the same fixtures before the protocol is
 treated as stable.
+
+### Sharing is a window and a shortcut, not a settings option (for now)
+
+Decision: Ctrl+Shift+V starts or stops sharing. The window shows the pairing code
+as a QR code, the pairing text, and whether a phone is connected. Closing the
+window stops sharing.
+
+Reason: a settings toggle would need a database schema change and a dialog
+change, which cannot be checked without a GTK build. The shortcut keeps the
+first version small and makes the pairing code visible when it is needed.
+
+Fixed port 47600, so a saved pairing keeps working. A clash shows an error.
+
+### The remote layer uses POSIX and no GLib
+
+Decision: `src/remote/` uses POSIX sockets, pthreads and a small SHA-1 and
+base64 instead of GIO's socket and HTTP pieces. The layering rule for
+`util/`, `core/` and `timing/` (stdlib only) is extended to `remote/`, which
+also stays free of GTK.
+
+Reason: it builds and runs its end-to-end test with nothing but a C compiler,
+so the protocol is checked in CI without the GTK stack. The cost is a small
+amount of socket code that GIO would otherwise supply.
+
+### Sharing copies state on each tick, not on each change
+
+Decision: the editor compares a fingerprint of the song (id, title, every letter
+and time) with the last one sent, once per 33 ms tick. Any change to the letters
+is then sent, with no hook at each edit path.
+
+Reason: the edit paths (typing, backspace, undo, redo, clear, CoRoll, reloads)
+are many and easy to miss one of. The fingerprint costs a loop over the letters
+per tick, which is small for a song.
+
+### Not verified
+
+The GTK side (editor and app) is written but has not been compiled: the GTK
+headers are not in the sandbox. The protocol, server, feed and QR code are
+built and tested here. The QR code was checked by decoding it with an
+independent decoder (zxing-cpp).

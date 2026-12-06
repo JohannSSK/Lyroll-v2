@@ -83,6 +83,8 @@ Sent once when a song is loaded, before any `playhead` for it.
 - `t`: the corrected time in ms (the time the viewer should show the letter).
   Letters are sorted by `t` ascending. A `t` may repeat.
 - The viewer draws a line break from `cp == 10`, and does not invent others.
+- A song with an empty `id` and no letters means nothing is open. The viewer
+  shows nothing until the next song.
 
 ### playhead (desktop → viewer)
 

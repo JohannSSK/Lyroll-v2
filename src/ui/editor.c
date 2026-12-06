@@ -8,6 +8,7 @@
 #include "core/lines.h"
 #include "core/lrc.h"
 #include "core/search.h"
+#include "remote/viewer_feed.h"
 #include "settings/settings.h"
 #include "ui/lyric_render.h"
 /* Playback rates offered by the UI. Down to 0.25x so there is room to type
@@ -91,6 +92,13 @@ struct Editor {
   EditHistory history;
   bool ticking; /* the audio tick is installed on our behalf */
   unsigned tick_count;
+
+  /* Lyric sharing with a phone viewer. Borrowed: the App owns the server and
+   * clears this before stopping it. NULL when nobody is sharing. */
+  ViewerServer *viewer;
+  uint64_t viewer_song_print; /* fingerprint of what the viewer was sent */
+  bool viewer_song_sent;
+  ViewerPlayheadFeed viewer_feed;
   char last_error[256];
 
   /* CoRoll: the text is fixed by an .lrc and the user performs only the
@@ -1306,12 +1314,69 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller,
 
 /* The audio tick: refresh the transport and, once a second, autosave so a
  * crash cannot lose much. */
+/* ---- lyric sharing ---------------------------------------------------- */
+
+/* Sends the song if it differs from what the viewer last got. Checked every
+ * tick, so every way of changing the letters is covered without a hook at
+ * each one. */
+static void viewer_sync_song(Editor *self) {
+  if (self->viewer == NULL) {
+    return;
+  }
+  const uint64_t print = viewer_feed_fingerprint(&self->buffer, self->song_id,
+                                                 self->song_title);
+  if (self->viewer_song_sent && print == self->viewer_song_print) {
+    return;
+  }
+  if (self->song_id == NULL) {
+    /* No song open: an empty song tells the viewer to show nothing. */
+    viewer_server_publish_song(self->viewer, "", "", NULL, 0);
+  } else {
+    ViewerLetter *letters = NULL;
+    size_t n = 0;
+    if (!viewer_feed_letters(&self->buffer, &letters, &n)) {
+      return; /* out of memory: try again next tick */
+    }
+    viewer_server_publish_song(
+        self->viewer, self->song_id,
+        self->song_title != NULL ? self->song_title : "", letters, n);
+    free(letters);
+  }
+  self->viewer_song_print = print;
+  self->viewer_song_sent = true;
+}
+
+static void viewer_publish_playhead(Editor *self) {
+  if (self->viewer == NULL || self->song_id == NULL) {
+    return;
+  }
+  const LyrollTimeMs t = editor_song_ms(self);
+  const bool playing = audio_is_playing(self->audio);
+  const double rate = editor_rate(self);
+  const int64_t now_ms = g_get_monotonic_time() / 1000;
+  if (viewer_feed_playhead_due(&self->viewer_feed, t, playing, rate, now_ms)) {
+    viewer_server_publish_playhead(self->viewer, t, playing, rate);
+  }
+}
+
+void editor_set_viewer(Editor *self, ViewerServer *viewer) {
+  g_return_if_fail(self != NULL);
+  self->viewer = viewer;
+  self->viewer_song_sent = false;
+  self->viewer_feed = (ViewerPlayheadFeed){0};
+  viewer_sync_song(self);
+}
+
+/* ---- construction ---------------------------------------------------- */
+
 static void on_tick(LyrollTimeMs song_ms, bool position_valid,
                     void *user_data) {
   (void)song_ms;
   (void)position_valid;
   Editor *self = user_data;
   self->tick_count++;
+  viewer_sync_song(self);
+  viewer_publish_playhead(self);
 
   /* Practice loop: rewind by one step each time the playhead has moved a step
    * past where the loop started, so a phrase can be drilled without touching
@@ -1686,6 +1751,7 @@ bool editor_open_song(Editor *self, const SongRecord *song) {
 
   editor_sync_status(self);
   gtk_widget_grab_focus(self->lyric_area);
+  viewer_sync_song(self);
   return true;
 }
 
@@ -1734,4 +1800,6 @@ void editor_close_song(Editor *self) {
   if (self->play_button != NULL) {
     gtk_button_set_label(GTK_BUTTON(self->play_button), "Play");
   }
+  /* Nothing is open now, so the viewer should show nothing. */
+  viewer_sync_song(self);
 }

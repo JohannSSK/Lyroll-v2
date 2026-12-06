@@ -15,7 +15,8 @@ jobs:
         run: |
           cc -std=c17 -Wall -Wextra -Wpedantic -Werror -Isrc \
             tests/test_viewer.c src/remote/viewer_proto.c src/remote/viewer_server.c \
-            -o test_viewer -pthread
+            src/remote/viewer_feed.c src/core/lyric_buffer.c \
+            -o test_viewer -pthread -lm
           timeout 120 ./test_viewer
 
   android:

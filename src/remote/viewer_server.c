@@ -567,6 +567,16 @@ void viewer_server_stop(ViewerServer *s) {
   free(s);
 }
 
+bool viewer_server_has_viewer(ViewerServer *s) {
+  if (!s) {
+    return false;
+  }
+  pthread_mutex_lock(&s->mu);
+  const bool authed = s->authed;
+  pthread_mutex_unlock(&s->mu);
+  return authed;
+}
+
 void viewer_server_publish_song(ViewerServer *s, const char *id,
                                 const char *title,
                                 const ViewerLetter *letters, size_t n_letters) {

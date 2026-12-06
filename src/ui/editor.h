@@ -7,6 +7,7 @@
 #include "core/lyric_buffer.h"
 #include "db/db.h"
 #include "library/library.h"
+#include "remote/viewer_server.h"
 #include "render/lyric_view.h"
 #include "settings/settings.h"
 #include "timing/timing.h"
@@ -54,6 +55,11 @@ bool editor_open_song(Editor *editor, const SongRecord *song);
 void editor_close_song(Editor *editor);
 bool editor_has_song(const Editor *editor);
 const char *editor_song_id(const Editor *editor);
+
+/* Share the open song and its playhead with a phone viewer (docs/PROTOCOL.md).
+ * The server is borrowed: the App starts it and must call this with NULL
+ * before stopping it. NULL stops sharing. */
+void editor_set_viewer(Editor *editor, ViewerServer *viewer);
 
 /* Persist the current letters. Returns false if there is no song or the write
  * failed. */

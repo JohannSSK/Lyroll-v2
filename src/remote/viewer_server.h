@@ -28,6 +28,9 @@ uint16_t viewer_server_port(const ViewerServer *s);
 /* Stops the server, disconnects any viewer, and joins its threads. */
 void viewer_server_stop(ViewerServer *s);
 
+/* True while a viewer has passed hello. */
+bool viewer_server_has_viewer(ViewerServer *s);
+
 /* Sends the song to the viewer now, and to any viewer that connects later. */
 void viewer_server_publish_song(ViewerServer *s, const char *id,
                                 const char *title,
