@@ -32,3 +32,18 @@ jobs:
       # editor test runs instead of being skipped (exit 77).
       - name: Test
         run: xvfb-run -a meson test -C build --print-errorlogs
+
+      # Meson counts a skipped test (exit 77) as passing. A skip here means a
+      # test that should run did not, so fail on it and list the results.
+      - name: Fail if any test was skipped
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          results = json.load(open("build/meson-logs/testlog.json"))
+          for r in results:
+              print(f"{r['result']:8} {r['name']}")
+          skipped = [r['name'] for r in results if r['result'] == 'SKIP']
+          if skipped:
+              print("skipped:", ", ".join(skipped))
+              sys.exit(1)
+          PY
