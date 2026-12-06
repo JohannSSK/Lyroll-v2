@@ -3,6 +3,7 @@
 #include <gtk/gtk.h>
 
 #include "audio/audio.h"
+#include "core/coroll.h"
 #include "core/lyric_buffer.h"
 #include "db/db.h"
 #include "library/library.h"
@@ -41,6 +42,12 @@ bool editor_is_view_mode(const Editor *editor);
 void editor_set_dirty_callback(Editor *editor, EditorDirtyFn fn,
                                void *user_data);
 
+/* Called once when a CoRoll take is completed by its last keystroke, after the
+ * take is stored. The app uses it to show the per-line drift report. */
+typedef void (*EditorTakeDoneFn)(void *user_data);
+void editor_set_take_done_callback(Editor *editor, EditorTakeDoneFn fn,
+                                   void *user_data);
+
 /* Start editing a song. Loads its letters from the database. */
 bool editor_open_song(Editor *editor, const SongRecord *song);
 /* Stop editing (saves nothing; the App saves on its own schedule). */
@@ -62,11 +69,64 @@ LyrollTimeMs editor_song_ms(const Editor *editor);
 /* Send a keystroke as if typed (used by tests and by the pane itself). */
 void editor_type_codepoint(Editor *editor, uint32_t codepoint);
 void editor_backspace(Editor *editor);
+
+/* Take back the last change to the take (a letter, a backspace, a clear) or
+ * put it back. Undo covers the text and its times but not the audio position:
+ * after undoing, the song keeps playing where it was. Returns true when
+ * something changed, so the caller can decide whether to redraw. */
+bool editor_undo(Editor *editor);
+bool editor_redo(Editor *editor);
+
+/* After a CoRoll take: how the timing compared with the .lrc, line by line.
+ * The report is filled from the take, so call it before the take is saved
+ * over. Returns false when no take has been performed. The caller frees the
+ * lines with coroll_report_free(). */
+bool editor_coroll_report(const Editor *editor, CoRollReport *report);
+
+/* One line of that report, ready to show: "4. in the dark: +40 ms late".
+ * `out` is filled from the report and the take's text. False when the index
+ * is out of range. */
+bool editor_coroll_report_line(const Editor *editor,
+                               const CoRollReport *report, size_t index,
+                               char **out);
+
+/* Write the take's timing as an .lrc file. `path` is written whole; an
+ * existing file is replaced. The format is minute:second.hundredths, which is
+ * all an .lrc can hold, so times are truncated to 10 ms. Returns false and
+ * sets `error` when the file cannot be written or the take is empty. */
+bool editor_export_lrc(Editor *editor, const char *path, GError **error);
+
+/* A suggested file name for the export: the song title, made safe, plus
+ * ".lrc". Owned by the caller. NULL when no song is open. */
+char *editor_suggested_lrc_name(const Editor *editor);
+
+/* Whether there is anything to undo or redo, for enabling menu items. */
+bool editor_can_undo(const Editor *editor);
+bool editor_can_redo(const Editor *editor);
 void editor_clear_letters(Editor *editor);
 
 /* Transport, wired to the buttons but also callable from the app. */
 void editor_toggle_play(Editor *editor);
 void editor_seek_relative(Editor *editor, LyrollTimeMs delta_ms);
+
+/* Jump to the start of a line of the take, which is how a long song is
+ * navigated without scrubbing blindly. `line` is 0-based and clamped; with no
+ * song open nothing happens. Returns the line actually jumped to, or 0. */
+size_t editor_seek_to_line(Editor *editor, size_t line);
+
+/* The line being sung at the current audio position. */
+size_t editor_current_line(const Editor *editor);
+
+/* Step to the start of the next/previous line and play from there. Returns
+ * the line landed on. */
+size_t editor_seek_line_step(Editor *editor, int direction);
+
+/* Lines in the take, 0 when no song is open. */
+size_t editor_line_count(const Editor *editor);
+
+/* The first line whose text contains `query` (the library's matching rule),
+ * or (size_t)-1 when nothing matches. Used by the lyric view's find. */
+size_t editor_find_line(const Editor *editor, const char *query);
 void editor_set_rate(Editor *editor, double rate);
 void editor_step_rate(Editor *editor, int direction);
 double editor_rate(const Editor *editor);

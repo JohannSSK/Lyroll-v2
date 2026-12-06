@@ -16,6 +16,7 @@
 #include "render/lyric_view.h"
 #include "ui/editor.h"
 #include "ui/settings_dialog.h"
+#include "ui/song_list.h"
 
 #include <gtk/gtk.h>
 
@@ -887,6 +888,206 @@ static void test_coroll_fullscreen_writes(void) {
 }
 
 
+/* Undo/redo, seek-to-line and find, over a real song. */
+static void test_undo_and_line_navigation(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-undo-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  GtkWidget *win = gtk_window_new();
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  gtk_window_set_child(GTK_WINDOW(win), editor_widget(ed));
+  assert(editor_open_song(ed, &song));
+
+  /* Nothing has happened yet, so there is nothing to take back. */
+  assert(!editor_can_undo(ed));
+  assert(!editor_can_redo(ed));
+  assert(!editor_undo(ed));
+
+  editor_type_codepoint(ed, 'a');
+  assert(editor_can_undo(ed));
+  editor_type_codepoint(ed, 'b');
+  editor_type_codepoint(ed, 'c');
+  assert(editor_buffer(ed)->len == 3);
+
+  /* Two steps back, one forward: the take is a, then ab again. */
+  assert(editor_undo(ed));
+  assert(editor_undo(ed));
+  assert(editor_buffer(ed)->len == 1);
+  assert(editor_can_redo(ed));
+  assert(editor_redo(ed));
+  assert(editor_buffer(ed)->len == 2);
+
+  /* A backspace is undoable too, unlike a raw buffer edit. */
+  editor_backspace(ed);
+  assert(editor_buffer(ed)->len == 1);
+  assert(editor_undo(ed));
+  assert(editor_buffer(ed)->len == 2);
+
+  /* A clear wipes the most work, so it had better be undoable. */
+  editor_clear_letters(ed);
+  assert(editor_buffer(ed)->len == 0);
+  assert(editor_undo(ed));
+  assert(editor_buffer(ed)->len == 2);
+
+  /* Lines: "ab", then Enter, then "cd". */
+  editor_type_codepoint(ed, '\n');
+  editor_type_codepoint(ed, 'c');
+  editor_type_codepoint(ed, 'd');
+  assert(editor_line_count(ed) == 2);
+  assert(editor_find_line(ed, "cd") == 1);
+  assert(editor_find_line(ed, "ab") == 0);
+  assert(editor_find_line(ed, "zz") == (size_t)-1);
+
+  /* Seeking to a line moves the audio there; the line starts when its first
+   * character was typed, which the test tone can reach. */
+  const LyrollTimeMs line1 = editor_seek_to_line(ed, 1);
+  (void)line1;
+  assert(editor_seek_to_line(ed, 1) == 1);
+  /* Out of range clamps to the last line rather than failing. */
+  assert(editor_seek_to_line(ed, 99) == 1);
+
+  gtk_window_destroy(GTK_WINDOW(win));
+  editor_free(ed);
+  audio_free(audio);
+  library_free(lib);
+  db_close(db);
+  g_free(db_path);
+  g_free(dir);
+}
+
+/* After a take, each line reports how far it drifted from the .lrc. */
+static void test_coroll_report_and_export(void) {
+  GError *error = NULL;
+  char *dir = g_dir_make_tmp("lyroll-report-XXXXXX", &error);
+  assert(dir != NULL);
+  char *db_path = g_build_filename(dir, "lyroll.db", NULL);
+  Db *db = db_open(db_path);
+  assert(db != NULL);
+  Library *lib = library_open(db, dir);
+  assert(lib != NULL);
+  char *wav = write_test_wav(dir);
+  char *song_id = library_import(lib, wav, &error);
+  assert(song_id != NULL);
+  g_remove(wav);
+  SongRecord song = {0};
+  assert(db_get_song(db, song_id, &song) == DB_OK);
+
+  char *lrc_path = g_build_filename(dir, "take.lrc", NULL);
+  FILE *f = fopen(lrc_path, "wb");
+  assert(f != NULL);
+  fputs("[00:00.00]one\n[00:01.00]two\n", f);
+  assert(fclose(f) == 0);
+
+  GtkWidget *win = gtk_window_new();
+  Audio *audio = audio_new();
+  Editor *ed = editor_new(audio, lib, db);
+  gtk_window_set_child(GTK_WINDOW(win), editor_widget(ed));
+  assert(editor_open_song(ed, &song));
+  assert(editor_coroll_load(ed, lrc_path));
+
+  /* Type the whole take slightly late: "one\ntwo" is 7 characters. */
+  for (int i = 0; i < 7; i++) {
+    assert(editor_coroll_key(ed));
+  }
+  assert(editor_coroll_complete(ed));
+
+  CoRollReport report;
+  assert(editor_coroll_report(ed, &report));
+  assert(report.count == 2);
+
+  char *line0 = NULL;
+  assert(editor_coroll_report_line(ed, &report, 0, &line0));
+  assert(line0 != NULL);
+  /* It names the line and says how it was timed, in words. */
+  assert(strstr(line0, "one") != NULL);
+  assert(strstr(line0, "late") != NULL || strstr(line0, "on time") != NULL);
+  g_free(line0);
+  /* Out of range is refused rather than reading past the end. */
+  char *bad = NULL;
+  assert(!editor_coroll_report_line(ed, &report, 99, &bad));
+  assert(bad == NULL);
+  coroll_report_free(&report);
+
+  /* Exporting writes a file the parser reads back as the same two lines. */
+  char *out_path = g_build_filename(dir, "out.lrc", NULL);
+  assert(editor_export_lrc(ed, out_path, &error));
+  char *written = NULL;
+  assert(g_file_get_contents(out_path, &written, NULL, &error));
+  assert(strstr(written, "one") != NULL);
+  assert(strstr(written, "two") != NULL);
+  Lrc back;
+  lrc_init(&back);
+  assert(lrc_parse(written, &back));
+  assert(back.len == 2);
+  assert(strcmp(back.lines[0].text, "one") == 0);
+  assert(strcmp(back.lines[1].text, "two") == 0);
+  lrc_free(&back);
+  g_free(written);
+
+  /* The suggested name is safe and ends in .lrc. */
+  char *suggested = editor_suggested_lrc_name(ed);
+  assert(suggested != NULL);
+  assert(g_str_has_suffix(suggested, ".lrc"));
+  assert(strchr(suggested, '/') == NULL);
+  g_free(suggested);
+
+  g_free(out_path);
+  g_free(lrc_path);
+  gtk_window_destroy(GTK_WINDOW(win));
+  editor_free(ed);
+  audio_free(audio);
+  library_free(lib);
+  db_close(db);
+  g_free(db_path);
+  g_free(dir);
+}
+
+/* The library filter hides rows without losing the songs behind them. */
+static SongRecord make_record(const char *id, const char *title) {
+  SongRecord r = {0};
+  r.id = (char *)id;
+  r.title = (char *)title;
+  r.asset_path = (char *)"x/y.mp3";
+  return r;
+}
+
+static void test_song_list_filter(void) {
+  SongList *l = song_list_new();
+  SongRecord songs[3] = {make_record("1", "Dark Star"),
+                         make_record("2", "Midnight City"),
+                         make_record("3", "dark horse")};
+  song_list_set_songs(l, songs, 3, NULL);
+  assert(song_list_song_count(l) == 3);
+  assert(song_list_shown_count(l) == 3);
+
+  song_list_filter(l, "dark");
+  assert(song_list_shown_count(l) == 2);
+  song_list_filter(l, "MIDNIGHT");
+  assert(song_list_shown_count(l) == 1);
+  song_list_filter(l, "zzz");
+  assert(song_list_shown_count(l) == 0);
+
+  /* Clearing the filter brings every song back: the snapshot was kept, so a
+   * search cannot lose a song from the library. */
+  song_list_filter(l, "");
+  assert(song_list_shown_count(l) == 3);
+  assert(song_list_song_count(l) == 3);
+  song_list_free(l);
+}
+
 int main(void) {
   ensure_display();
   test_headless_cycle();
@@ -899,6 +1100,9 @@ int main(void) {
   test_coroll_take();
   test_coroll_play_returns_focus();
   test_coroll_fullscreen_writes();
+  test_undo_and_line_navigation();
+  test_coroll_report_and_export();
+  test_song_list_filter();
   printf("ok\n");
   return 0;
 }

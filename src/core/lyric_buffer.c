@@ -50,7 +50,7 @@ bool lb_pop(LyricBuffer *lb) {
 
 /* Encode one code point as UTF-8 into out (at least 4 bytes).
  * Invalid code points (surrogates, > U+10FFFF) become '?'. Returns length. */
-static size_t utf8_encode(uint32_t cp, char *out) {
+size_t lb_utf8_encode(uint32_t cp, char *out) {
   if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
     out[0] = '?';
     return 1;
@@ -84,7 +84,7 @@ char *lb_to_utf8(const LyricBuffer *lb) {
   }
   size_t n = 0;
   for (size_t i = 0; i < lb->len; i++) {
-    n += utf8_encode(lb->items[i].codepoint, s + n);
+    n += lb_utf8_encode(lb->items[i].codepoint, s + n);
   }
   s[n] = '\0';
   return s;

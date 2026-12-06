@@ -316,6 +316,122 @@ static void test_utf8_text(void) {
   lrc_free(&lrc);
 }
 
+/* A take that lands exactly on its anchors scores zero everywhere. */
+static void test_report_perfect(void) {
+  Lrc lrc;
+  lrc_init(&lrc);
+  assert(lrc_parse("[00:01.00]ab\n[00:02.00]cd\n", &lrc));
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+
+  assert(coroll_press(&cr, 1000)); /* a at its anchor */
+  assert(coroll_press(&cr, 1010)); /* b */
+  assert(coroll_press(&cr, 1020)); /* Enter */
+  assert(coroll_press(&cr, 2000)); /* c at its anchor */
+  assert(coroll_press(&cr, 2010)); /* d */
+
+  CoRollReport report;
+  assert(coroll_report(&cr, &report));
+  assert(report.count == 2);
+  assert(report.lines[0].anchor_ms == 1000);
+  assert(report.lines[0].drift_ms == 0);
+  assert(report.lines[0].char_count == 2);
+  assert(report.lines[1].anchor_ms == 2000);
+  assert(report.lines[1].drift_ms == 0);
+  assert(report.mean_abs_drift_ms == 0);
+  coroll_report_free(&report);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* Late on one line, early on the other: the mean is of the magnitudes, not
+ * of the signed drifts (which would cancel out and read as perfect). */
+static void test_report_drift_does_not_cancel(void) {
+  Lrc lrc;
+  lrc_init(&lrc);
+  assert(lrc_parse("[00:01.00]ab\n[00:02.00]cd\n", &lrc));
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+
+  assert(coroll_press(&cr, 1200)); /* 200 ms late */
+  assert(coroll_press(&cr, 1210));
+  assert(coroll_press(&cr, 1220));
+  assert(coroll_press(&cr, 1800)); /* 200 ms early */
+  assert(coroll_press(&cr, 1810));
+
+  CoRollReport report;
+  assert(coroll_report(&cr, &report));
+  assert(report.count == 2);
+  assert(report.lines[0].drift_ms == 200);
+  assert(report.lines[1].drift_ms == -200);
+  /* Both are 200 out, so the mean magnitude is 200, not 0. */
+  assert(report.mean_abs_drift_ms == 200);
+  coroll_report_free(&report);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* The worst line is reported, so the UI can point at the one to practise. */
+static void test_report_worst_line(void) {
+  Lrc lrc;
+  lrc_init(&lrc);
+  assert(lrc_parse("[00:01.00]a\n[00:02.00]b\n[00:03.00]c\n", &lrc));
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+
+  /* Text is "a\nb\nc": press 1 is 'a', press 2 the first Enter, press 3
+   * line 2's 'b', press 4 the second Enter, press 5 line 3's 'c'. */
+  assert(coroll_press(&cr, 1010)); /* 'a', +10 on line 1 */
+  assert(coroll_press(&cr, 2000)); /* Enter, on time */
+  assert(coroll_press(&cr, 3300)); /* 'b', +1300 on line 2 -- the worst */
+  assert(coroll_press(&cr, 3010)); /* Enter */
+  assert(coroll_press(&cr, 3010)); /* 'c', +10 on line 3 */
+
+  CoRollReport report;
+  assert(coroll_report(&cr, &report));
+  assert(report.count == 3);
+  assert(report.lines[0].drift_ms == 10);
+  assert(report.lines[1].drift_ms == 1300);
+  assert(report.lines[2].drift_ms == 10);
+  assert(report.worst_line == 1);
+  coroll_report_free(&report);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+/* A line that was never reached has no timing to judge, so it must not be
+ * counted as perfectly on time. */
+static void test_report_untyped_lines(void) {
+  Lrc lrc;
+  lrc_init(&lrc);
+  assert(lrc_parse("[00:01.00]ab\n[00:02.00]cd\n", &lrc));
+  CoRoll cr;
+  assert(coroll_begin(&cr, &lrc));
+  assert(coroll_press(&cr, 1000)); /* only line 1 started */
+
+  CoRollReport report;
+  assert(coroll_report(&cr, &report));
+  assert(report.count == 2);
+  assert(report.lines[0].drift_ms == 0);
+  /* Line 2 was never typed: report it as unplaced rather than on time. */
+  assert(!report.lines[1].typed);
+  coroll_report_free(&report);
+  coroll_free(&cr);
+  lrc_free(&lrc);
+}
+
+static void test_format_drift(void) {
+  char out[COROLL_DRIFT_TEXT_MAX];
+  coroll_format_drift(out, sizeof out, 0);
+  assert(strcmp(out, "+0 ms") == 0);
+  coroll_format_drift(out, sizeof out, -40);
+  assert(strcmp(out, "-40 ms") == 0);
+  coroll_format_drift(out, sizeof out, 1200);
+  assert(strcmp(out, "+1.2 s") == 0);
+  coroll_format_drift(out, sizeof out, -1234);
+  assert(strcmp(out, "-1.2 s") == 0);
+}
+
 int main(void) {
   test_text_is_fixed_and_present();
   test_press_any_time();
@@ -329,6 +445,11 @@ int main(void) {
   test_restart_from_text();
   test_empty_input_is_refused();
   test_utf8_text();
+  test_report_perfect();
+  test_report_drift_does_not_cancel();
+  test_report_worst_line();
+  test_report_untyped_lines();
+  test_format_drift();
   printf("ok\n");
   return 0;
 }

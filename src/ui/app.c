@@ -28,9 +28,26 @@ struct App {
   SettingsDialog *settings_dialog;
   LyrollSettings settings;
   GtkWidget *coroll_badge; /* shown while the open song is a CoRoll take */
+  /* Find-a-line, as a page like Settings rather than a pop-up. */
+  GtkWidget *find_box;
+  GtkWidget *find_entry;
+  GtkWidget *find_result;
+  /* CoRoll report: what the finished take scored, line by line. */
+  GtkWidget *report_box;
+  GtkWidget *report_list;
   char *open_song_id;
   char *db_error;
 };
+
+static void show_settings_page(App *self, bool show);
+static void app_show_report(App *self);
+static void app_prompt_export_lrc(App *self);
+
+/* A take just finished. Its timing is fresh in the user's mind, so this is
+ * when the drift report is worth reading. */
+static void on_take_done(void *user_data) { app_show_report(user_data); }
+
+static void app_prompt_find_line(App *self);
 
 static void app_set_view_mode(App *self, bool view_mode) {
   if (view_mode && !editor_has_song(self->editor)) {
@@ -405,6 +422,191 @@ static void apply_settings(App *self) {
   }
 }
 
+/* ---- CoRoll report --------------------------------------------------- */
+
+/* Show how the finished take scored. Called right after a take completes, so
+ * the user sees which lines ran late while the performance is fresh. */
+static void app_show_report(App *self) {
+  if (self->stack == NULL || !editor_has_song(self->editor)) {
+    return;
+  }
+  CoRollReport report;
+  if (!editor_coroll_report(self->editor, &report)) {
+    return;
+  }
+
+  if (self->report_box == NULL) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    gtk_widget_set_margin_top(box, 12);
+    gtk_widget_set_margin_bottom(box, 12);
+    gtk_widget_set_valign(box, GTK_ALIGN_START);
+
+    GtkWidget *title = gtk_label_new("How the take went");
+    gtk_widget_add_css_class(title, "title-3");
+    gtk_widget_set_halign(title, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(box), title);
+
+    self->report_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_box_append(GTK_BOX(box), self->report_list);
+
+    GtkWidget *close = gtk_button_new_with_label("Back");
+    gtk_widget_set_halign(close, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(close, 8);
+    g_signal_connect_swapped(close, "clicked", G_CALLBACK(show_settings_page),
+                             self);
+    gtk_box_append(GTK_BOX(box), close);
+
+    gtk_stack_add_named(GTK_STACK(self->stack), box, "report");
+    self->report_box = box;
+  }
+
+  /* Rebuild the contents every time: the previous take's lines must not
+   * linger under this one's heading. */
+  GtkWidget *child = gtk_widget_get_first_child(self->report_list);
+  while (child != NULL) {
+    GtkWidget *next = gtk_widget_get_next_sibling(child);
+    gtk_box_remove(GTK_BOX(self->report_list), child);
+    child = next;
+  }
+
+  char *headline = g_strdup_printf(
+      "Typically %lld ms out%s", (long long)report.mean_abs_drift_ms,
+      report.worst_line != (size_t)-1 ? "" : " (nothing typed)");
+  GtkWidget *lead = gtk_label_new(headline);
+  gtk_widget_add_css_class(lead, "heading");
+  gtk_widget_set_halign(lead, GTK_ALIGN_START);
+  gtk_box_append(GTK_BOX(self->report_list), lead);
+  g_free(headline);
+
+  /* Only the lines that were actually performed: a report full of "not typed"
+   * for a take the user stopped halfway helps nobody. */
+  size_t shown = 0;
+  for (size_t i = 0; i < report.count; i++) {
+    char *text = NULL;
+    if (!editor_coroll_report_line(self->editor, &report, i, &text)) {
+      continue;
+    }
+    if (!report.lines[i].typed) {
+      g_free(text);
+      continue;
+    }
+    GtkWidget *row = gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(row), 0.0f);
+    gtk_widget_add_css_class(row, "monospace");
+    gtk_box_append(GTK_BOX(self->report_list), row);
+    g_free(text);
+    shown++;
+  }
+  if (shown == 0) {
+    GtkWidget *none = gtk_label_new("No line was timed: nothing to report.");
+    gtk_widget_add_css_class(none, "dim-label");
+    gtk_widget_set_halign(none, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(self->report_list), none);
+  }
+
+  coroll_report_free(&report);
+  gtk_stack_set_visible_child_name(GTK_STACK(self->stack), "report");
+}
+
+static void on_report_action(GSimpleAction *action, GVariant *param,
+                            gpointer user_data) {
+  (void)action;
+  (void)param;
+  app_show_report((App *)user_data);
+}
+
+/* ---- find a line ------------------------------------------------------ */
+
+/* The find page is built once and reused, like the settings page. It lists
+ * the matching line and a count, and Enter jumps the audio there. */
+static void on_find_changed(GtkEditable *editable, gpointer user_data) {
+  App *self = user_data;
+  const char *query = gtk_editable_get_text(editable);
+  const size_t total = editor_line_count(self->editor);
+  if (query == NULL || query[0] == '\0') {
+    gtk_label_set_text(GTK_LABEL(self->find_result),
+                       total > 0 ? "Type to find a line." : "No song open.");
+    return;
+  }
+  const size_t found = editor_find_line(self->editor, query);
+  if (found == (size_t)-1) {
+    gtk_label_set_text(GTK_LABEL(self->find_result), "No line matches.");
+    return;
+  }
+  char *msg = g_strdup_printf("Line %zu of %zu · Enter to jump there",
+                              found + 1, total);
+  gtk_label_set_text(GTK_LABEL(self->find_result), msg);
+  g_free(msg);
+}
+
+static void on_find_activate(GtkEntry *entry, gpointer user_data) {
+  (void)entry;
+  App *self = user_data;
+  const char *query = gtk_editable_get_text(GTK_EDITABLE(self->find_entry));
+  if (query == NULL || query[0] == '\0') {
+    return;
+  }
+  const size_t found = editor_find_line(self->editor, query);
+  if (found == (size_t)-1) {
+    return;
+  }
+  editor_seek_to_line(self->editor, found);
+  show_settings_page(self, false);
+  gtk_editable_set_text(GTK_EDITABLE(self->find_entry), "");
+}
+
+static void on_find_close(void *user_data) {
+  show_settings_page((App *)user_data, false);
+}
+
+static void app_prompt_find_line(App *self) {
+  if (self->stack == NULL) {
+    return;
+  }
+  if (self->find_box == NULL) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    gtk_widget_set_margin_top(box, 12);
+    gtk_widget_set_valign(box, GTK_ALIGN_START);
+
+    GtkWidget *title = gtk_label_new("Find a line");
+    gtk_widget_add_css_class(title, "title-3");
+    gtk_widget_set_halign(title, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(box), title);
+
+    self->find_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(self->find_entry),
+                                   "Words from the line");
+    gtk_box_append(GTK_BOX(box), self->find_entry);
+
+    self->find_result = gtk_label_new("Type to find a line.");
+    gtk_widget_set_halign(self->find_result, GTK_ALIGN_START);
+    gtk_widget_add_css_class(self->find_result, "dim-label");
+    gtk_box_append(GTK_BOX(box), self->find_result);
+
+    GtkWidget *close = gtk_button_new_with_label("Close");
+    gtk_widget_set_halign(close, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(box), close);
+
+    g_signal_connect(self->find_entry, "changed", G_CALLBACK(on_find_changed),
+                     self);
+    g_signal_connect(self->find_entry, "activate",
+                     G_CALLBACK(on_find_activate), self);
+    g_signal_connect_swapped(close, "clicked", G_CALLBACK(on_find_close), self);
+
+    gtk_stack_add_named(GTK_STACK(self->stack), box, "find");
+    self->find_box = box;
+  }
+  /* Recompute against whatever is open now; the page may be stale after a
+   * song change. */
+  on_find_changed(GTK_EDITABLE(self->find_entry), self);
+  gtk_stack_set_visible_child_name(GTK_STACK(self->stack), "find");
+  gtk_widget_grab_focus(self->find_entry);
+}
+
 static void show_settings_page(App *self, bool show) {
   if (self->stack == NULL) {
     return;
@@ -529,6 +731,12 @@ static void add_actions(App *self) {
       {"coroll-restart", "<primary>r"},
       {"settings", "<primary>comma"},
       {"toggle-view-mode", "F11"},
+      {"undo", "<primary>z"},
+      {"redo", "<primary><shift>z"},
+      {"next-line", "<primary>Page_Down"},
+      {"previous-line", "<primary>Page_Up"},
+      {"find-line", "<primary>f"},
+      {"export-lrc", "<primary><shift>e"},
       {NULL, NULL},
   };
   for (size_t i = 0; app_shortcuts[i][0] != NULL; i++) {
@@ -663,6 +871,121 @@ static void on_toggle_view_mode_action(GSimpleAction *action, GVariant *param,
   app_set_view_mode(self, !editor_is_view_mode(self->editor));
 }
 
+static void on_export_lrc_chosen(GObject *source, GAsyncResult *result,
+                                gpointer user_data) {
+  App *self = user_data;
+  GError *error = NULL;
+  GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result,
+                                            &error);
+  if (file == NULL) {
+    g_clear_error(&error); /* the user cancelled */
+    return;
+  }
+  char *path = g_file_get_path(file);
+  g_object_unref(file);
+  if (path == NULL) {
+    return;
+  }
+  /* A dialog that does not append it leaves "song" without the extension. */
+  char *target = g_str_has_suffix(path, ".lrc") ? g_strdup(path)
+                                                : g_strconcat(path, ".lrc", NULL);
+  GError *write_error = NULL;
+  if (!editor_export_lrc(self->editor, target, &write_error)) {
+    char *msg = g_strdup_printf(
+        "The .lrc could not be written:\n%s",
+        write_error != NULL ? write_error->message : "unknown error");
+    GtkAlertDialog *alert = gtk_alert_dialog_new("%s", msg);
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+    g_free(msg);
+    g_clear_error(&write_error);
+  }
+  g_free(target);
+  g_free(path);
+}
+
+/* Ask where to save the timing, then hand it to the editor. Shared by the
+ * header button and the action so both open the same dialog. */
+static void app_prompt_export_lrc(App *self) {
+  if (!editor_has_song(self->editor)) {
+    GtkAlertDialog *alert = gtk_alert_dialog_new(
+        "Open a song first: its timing is what gets exported.");
+    gtk_alert_dialog_show(alert, GTK_WINDOW(self->window));
+    g_object_unref(alert);
+    return;
+  }
+
+  GtkFileDialog *dialog = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dialog, "Export timing as .lrc");
+  gtk_file_dialog_set_accept_label(dialog, "Export");
+
+  GtkFileFilter *filter = gtk_file_filter_new();
+  gtk_file_filter_set_name(filter, "LRC lyrics");
+  gtk_file_filter_add_pattern(filter, "*.lrc");
+  gtk_file_filter_add_suffix(filter, "lrc");
+  GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+  g_list_store_append(filters, filter);
+  gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+  gtk_file_dialog_set_default_filter(dialog, filter);
+
+  char *name = editor_suggested_lrc_name(self->editor);
+  if (name != NULL) {
+    GFile *folder = g_file_new_for_path(g_get_home_dir());
+    gtk_file_dialog_set_initial_folder(dialog, folder);
+    g_object_unref(folder);
+    gtk_file_dialog_set_initial_name(dialog, name);
+    g_free(name);
+  }
+
+  gtk_file_dialog_save(dialog, GTK_WINDOW(self->window), NULL,
+                       on_export_lrc_chosen, self);
+  g_object_unref(filters);
+  g_object_unref(filter);
+  g_object_unref(dialog);
+}
+
+static void on_export_lrc_action(GSimpleAction *action, GVariant *param,
+                                 gpointer user_data) {
+  (void)action;
+  (void)param;
+  app_prompt_export_lrc((App *)user_data);
+}
+
+static void on_undo_action(GSimpleAction *action, GVariant *param,
+                           gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_undo(((App *)user_data)->editor);
+}
+
+static void on_redo_action(GSimpleAction *action, GVariant *param,
+                           gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_redo(((App *)user_data)->editor);
+}
+
+static void on_next_line_action(GSimpleAction *action, GVariant *param,
+                                gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_seek_line_step(((App *)user_data)->editor, +1);
+}
+
+static void on_previous_line_action(GSimpleAction *action, GVariant *param,
+                                    gpointer user_data) {
+  (void)action;
+  (void)param;
+  editor_seek_line_step(((App *)user_data)->editor, -1);
+}
+
+static void on_find_line_action(GSimpleAction *action, GVariant *param,
+                                gpointer user_data) {
+  (void)action;
+  (void)param;
+  app_prompt_find_line((App *)user_data);
+}
+
 static void install_window_actions(App *self) {
   /* Designated initialisers keep -Wmissing-field-initializers quiet and make
    * the unused GActionEntry fields explicit. */
@@ -683,6 +1006,13 @@ static void install_window_actions(App *self) {
       {.name = "coroll-exit", .activate = on_coroll_exit_action},
       {.name = "settings", .activate = on_settings_action},
       {.name = "toggle-view-mode", .activate = on_toggle_view_mode_action},
+      {.name = "undo", .activate = on_undo_action},
+      {.name = "redo", .activate = on_redo_action},
+      {.name = "next-line", .activate = on_next_line_action},
+      {.name = "previous-line", .activate = on_previous_line_action},
+      {.name = "find-line", .activate = on_find_line_action},
+      {.name = "export-lrc", .activate = on_export_lrc_action},
+      {.name = "report", .activate = on_report_action},
   };
   /* Actions belong to the window so they only fire while it has focus. */
   GSimpleActionGroup *group = g_simple_action_group_new();
@@ -716,6 +1046,7 @@ App *app_new(GtkApplication *gtk_app) {
 
   self->editor = editor_new(self->audio, self->library, self->db);
   editor_set_dirty_callback(self->editor, on_editor_dirty, self);
+  editor_set_take_done_callback(self->editor, on_take_done, self);
 
   self->split = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
   gtk_paned_set_start_child(GTK_PANED(self->split),
@@ -771,6 +1102,24 @@ App *app_new(GtkApplication *gtk_app) {
                            G_CALLBACK(on_coroll_import_requested), self);
   /* The badge says the open song is a CoRoll take; the ellipsis keeps the
    * button that starts one visually distinct from it. */
+  /* Export and Report are next to CoRoll: they are the two things a finished
+   * take is for, and a shortcut alone would leave them undiscoverable. */
+  GtkWidget *export_button = gtk_button_new_with_label("Export…");
+  gtk_widget_set_tooltip_text(
+      export_button, "Write the timing as an .lrc (Ctrl+Shift+E)");
+  gtk_widget_add_css_class(export_button, "flat");
+  g_signal_connect_swapped(export_button, "clicked",
+                           G_CALLBACK(app_prompt_export_lrc), self);
+  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), export_button);
+
+  GtkWidget *report_button = gtk_button_new_with_label("Report");
+  gtk_widget_set_tooltip_text(report_button,
+                              "How the last take compared with the .lrc");
+  gtk_widget_add_css_class(report_button, "flat");
+  g_signal_connect_swapped(report_button, "clicked",
+                           G_CALLBACK(app_show_report), self);
+  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), report_button);
+
   gtk_header_bar_pack_end(GTK_HEADER_BAR(header), coroll_button);
   gtk_header_bar_pack_end(GTK_HEADER_BAR(header), self->coroll_badge);
 
